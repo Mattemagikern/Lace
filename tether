@@ -1,16 +1,21 @@
 #!/bin/bash
 set -euo pipefail
 
-REMOTE="${TETHER_REMOTE:-workspace}"
-TARGET_DIR="${TETHER_TARGET:-/mnt/workspace/zephyr}"
-SYNC="${TETHER_SYNC:-lace}"
-LOCAL_DIR="${TETHER_LOCAL:-./}"
-
-IGNORE=()
-[[ -n "${TETHER_IGNORE:-}" ]] && read -ra IGNORE <<< "$TETHER_IGNORE"
+unset REMOTE TARGET_DIR SYNC LOCAL_DIR IGNORE
 
 RC="${TETHER_RC:-$(dirname "$(readlink -f "$0")")/.tetherrc}"
+ENV=()
+for v in ${!TETHER_@}; do ENV+=("$v=${!v}"); done
 [[ -f "$RC" ]] && source "$RC"
+for kv in ${ENV[@]+"${ENV[@]}"}; do declare "$kv"; done
+
+SYNC="${TETHER_SYNC:-${SYNC:-lace}}"
+REMOTE="${TETHER_REMOTE:-${REMOTE:-}}"
+TARGET_DIR="${TETHER_TARGET:-${TARGET_DIR:-}}"
+LOCAL_DIR="${TETHER_LOCAL:-${LOCAL_DIR:-./}}"
+
+[[ -n "${TETHER_IGNORE:-}" ]] && read -ra IGNORE <<< "$TETHER_IGNORE"
+[[ -v IGNORE ]] || IGNORE=()
 
 REMOTE_PATH="$REMOTE:$TARGET_DIR"
 
@@ -39,7 +44,8 @@ Options:
                   Skip paths matching <pat>. May be given more than once.
   -h, --help      Show this help.
 
-Configuration (env vars or \$TETHER_RC, default ./.tetherrc):
+Configuration (env vars override \$TETHER_RC, default: .tetherrc next to
+this script):
   TETHER_REMOTE   SSH host or alias        (current: $REMOTE)
   TETHER_TARGET   Remote directory         (current: $TARGET_DIR)
   TETHER_LOCAL    Local directory          (current: $LOCAL_DIR)
@@ -57,6 +63,7 @@ while [[ $# -gt 0 ]]; do
 		-i|--ignore) IGNORE+=("${2:?--ignore requires a pattern}"); shift 2 ;;
 		-h|--help)  usage; exit 0 ;;
 		--)         shift; ARGS=("$@"); break ;;
+		-*)         echo "tether: unknown option: $1 (use '--' before a command starting with '-')" >&2; exit 1 ;;
 		*)          ARGS=("$@"); break ;;
 	esac
 done
@@ -87,12 +94,28 @@ sync() {
 }
 
 rexec() {
-	ssh -t "$REMOTE" "bash -lc 'cd $(printf %q "$TARGET_DIR" | sed 's/\\~/~/g') && $1'"
+	local tty=-T dir
+	[[ -t 0 ]] && ! $DETACH && tty=-t
+	dir=$(printf %q "$TARGET_DIR" | sed 's/\\~/~/g')
+	ssh "$tty" "$REMOTE" "bash -lc $(printf %q "cd $dir && $1")"
 }
 
 if $EXEC && [[ ${#ARGS[@]} -eq 0 ]]; then
 	echo "tether: no command given (use --no-exec to sync only)" >&2
 	usage >&2
+	exit 1
+fi
+
+if $DETACH && $PULL; then
+	echo "tether: --detach and --pull cannot be combined" >&2
+	exit 1
+fi
+
+missing=()
+[[ -n "$REMOTE" ]] || missing+=(TETHER_REMOTE)
+[[ -n "$TARGET_DIR" ]] || missing+=(TETHER_TARGET)
+if [[ ${#missing[@]} -gt 0 ]]; then
+	echo "tether: not configured: ${missing[*]} (set in the environment or $RC)" >&2
 	exit 1
 fi
 

@@ -3,12 +3,13 @@ module github.com/mattemagikern/lace
 go 1.25.2
 
 require (
-	github.com/Mattemagikern/flags v0.0.2
+	github.com/Mattemagikern/flags v0.1.0
 	github.com/charmbracelet/log v1.0.0
 	github.com/klauspost/compress v1.18.1
 	github.com/schollz/progressbar/v3 v3.18.0
 	github.com/vmihailenco/msgpack/v5 v5.4.1
 	golang.org/x/crypto v0.43.0
+	golang.org/x/sys v0.37.0
 	golang.org/x/term v0.36.0
 )
 
@@ -29,5 +30,4 @@ require (
 	github.com/vmihailenco/tagparser/v2 v2.0.0 // indirect
 	github.com/xo/terminfo v0.0.0-20220910002029-abceb7e1c41e // indirect
 	golang.org/x/exp v0.0.0-20231006140011-7918f672742d // indirect
-	golang.org/x/sys v0.37.0 // indirect
 )

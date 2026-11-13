@@ -6,6 +6,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	charmlog "github.com/charmbracelet/log"
@@ -43,12 +44,12 @@ func main() {
 func run() int {
 	args, err := cfg.Make()
 	if err != nil {
-		fmt.Println(err)
+		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
 
 	if cfg.Version {
-		fmt.Println(cfg.VERSION)
+		fmt.Println(cfg.VersionString())
 		return 0
 	}
 
@@ -61,9 +62,10 @@ func run() int {
 		server_command += " --verbose"
 	}
 	slog.SetDefault(logger)
+	syscall.Umask(0)
 
 	if _, err := files.NewMatcher(cfg.Ignore); err != nil {
-		fmt.Println(err)
+		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
 
@@ -83,8 +85,8 @@ func run() int {
 		return 0
 	}
 
-	if len(args) < 2 {
-		fmt.Println("Not enough arguments")
+	if len(args) != 2 {
+		fmt.Fprintf(os.Stderr, "expected <source> <destination>, got %d arguments\n", len(args))
 		return 1
 	}
 
@@ -97,58 +99,66 @@ func run() int {
 	}
 
 	push := true
-	var src, dest, remote string
+	var local, remotePath, remote string
 	var pipe func(string, string) exec.Pipe
 	if !strings.Contains(from, ":") && !strings.Contains(to, ":") {
 		pipe = osexec.NewPipe
-		src = from
-		remote, dest = to, to
+		local = from
+		remote, remotePath = to, to
 	} else {
 		pipe = ssh.NewPipe
 		if strings.Contains(from, ":") {
 			remote = from
-			src = to
+			local = to
 			push = false
 		} else {
 			remote = to
-			src = from
+			local = from
 		}
-		remote, dest = ssh.ParseDestination(remote)
+		remote, remotePath = ssh.ParseDestination(remote)
 	}
 
-	if push {
-		if _, err := os.Lstat(src); err != nil {
-			fmt.Printf("source path does not exist: %s\n", from)
-			return 1
-		}
-	} else if err := os.MkdirAll(src, 0o755); err != nil {
-		fmt.Printf("failed to create destination: %s\n", dest)
+	if local == "" || remotePath == "" {
+		fmt.Fprintln(os.Stderr, "empty source or destination path")
 		return 1
 	}
 
 	st := client.NewStatus(os.Stderr)
 	defer st.Clear()
 
-	ws.SpawnWorkers(cfg.Jobs, remote, server_command, pipe, cfg.Dryrun)
-	defer ws.Wait()
-	defer ws.Close()
-	c, err := client.NewClient(src, dest, ws, cfg.Ignore, st)
-	if err != nil {
+	st.Set("Connecting...")
+	if err := ws.SpawnWorkers(cfg.Jobs, remote, server_command, pipe, cfg.Dryrun); err != nil {
 		st.Clear()
-		fmt.Printf("failed to create client: %v\n", err)
+		fmt.Fprintf(os.Stderr, "failed to connect: %v\n", err)
 		return 1
 	}
+	err = transfer(local, remotePath, push, st)
+	ws.Close()
+	ws.Wait()
+	st.Clear()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	if n := ws.Failures(); n > 0 {
+		fmt.Fprintf(os.Stderr, "%d operations failed\n", n)
+		return 1
+	}
+	return 0
+}
 
+func transfer(local, remotePath string, push bool, st *client.Status) error {
+	c, err := client.NewClient(local, remotePath, ws, cfg.Ignore, st)
+	if err != nil {
+		return fmt.Errorf("failed to create client: %w", err)
+	}
 	if push {
 		err = c.Push()
 	} else {
 		err = c.Pull()
 	}
-
 	if err != nil {
-		st.Clear()
-		fmt.Printf("file transfer failed: %v\n", err)
-		return 1
+		return fmt.Errorf("file transfer failed: %w", err)
 	}
-	return 0
+	return nil
 }

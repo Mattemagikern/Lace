@@ -1,39 +1,69 @@
 package ssh
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/mattemagikern/lace/cfg"
 	"github.com/mattemagikern/lace/exec"
 	"golang.org/x/crypto/ssh"
 )
 
-var (
-	clientsMu sync.Mutex
-	clients   = map[string]*ssh.Client{}
-)
-
-func sharedClient(remote string, cfg *ssh.ClientConfig, chain []hop) (*ssh.Client, error) {
-	clientsMu.Lock()
-	defer clientsMu.Unlock()
-	key := clientKey(remote, chain)
-	if c, ok := clients[key]; ok {
-		return c, nil
-	}
-	c, err := dialChain(remote, cfg, chain)
-	if err != nil {
-		return nil, err
-	}
-	clients[key] = c
-	return c, nil
+type sharedConn struct {
+	ready  chan struct{}
+	client *ssh.Client
+	err    error
 }
 
-func clientKey(remote string, chain []hop) string {
-	key := remote
+var (
+	clientsMu sync.Mutex
+	clients   = map[string]*sharedConn{}
+	connSeq   atomic.Uint64
+)
+
+const maxConnShards = 4
+
+func connShards() int {
+	n := cfg.Jobs
+	if n > maxConnShards {
+		n = maxConnShards
+	}
+	if n < 1 {
+		n = 1
+	}
+	return n
+}
+
+func sharedClient(remote string, cfg *ssh.ClientConfig, chain []hop, shard int) (*ssh.Client, error) {
+	key := clientKey(remote, chain, shard)
+	clientsMu.Lock()
+	sc, ok := clients[key]
+	if !ok {
+		sc = &sharedConn{ready: make(chan struct{})}
+		clients[key] = sc
+	}
+	clientsMu.Unlock()
+	if !ok {
+		sc.client, sc.err = dialChain(remote, cfg, chain)
+		if sc.err != nil {
+			clientsMu.Lock()
+			delete(clients, key)
+			clientsMu.Unlock()
+		}
+		close(sc.ready)
+	}
+	<-sc.ready
+	return sc.client, sc.err
+}
+
+func clientKey(remote string, chain []hop, shard int) string {
+	key := strconv.Itoa(shard) + "|" + remote
 	for _, h := range chain {
 		key = h.remote + "|" + key
 	}
@@ -73,8 +103,8 @@ type SSH struct {
 	command string
 	ssh_cfg *ssh.ClientConfig
 	chain   []hop
+	err     error
 
-	client  *ssh.Client
 	session *ssh.Session
 	stdin   io.WriteCloser
 	stdout  io.Reader
@@ -114,25 +144,27 @@ func parseSSHAddr(input string) (user, host, port string) {
 func NewPipe(target string, command string) exec.Pipe {
 	user, hostAddress, port := parseSSHAddr(target)
 	remote := expandHostAddress(hostAddress, port)
-	cfg, err := MakeSSHConfig(hostAddress)
-
-	if err == nil {
-		if user != "" {
-			cfg.User = user
-		}
+	cfg, err := MakeSSHConfig(hostAddress, remote)
+	if err == nil && user != "" {
+		cfg.User = user
 	}
 
-	chain, _ := proxyChain(hostAddress)
+	chain, chainErr := proxyChain(hostAddress)
 	return &SSH{
 		ssh_cfg: cfg,
 		remote:  remote,
 		command: command,
 		chain:   chain,
+		err:     errors.Join(err, chainErr),
 	}
 }
 
 func (peer *SSH) Open() error {
-	client, err := sharedClient(peer.remote, peer.ssh_cfg, peer.chain)
+	if peer.err != nil {
+		return peer.err
+	}
+	shard := int(connSeq.Add(1)-1) % connShards()
+	client, err := sharedClient(peer.remote, peer.ssh_cfg, peer.chain, shard)
 	if err != nil {
 		return err
 	}
@@ -152,7 +184,6 @@ func (peer *SSH) Open() error {
 		return err
 	}
 
-	peer.client = client
 	peer.session = session
 	peer.stdin = stdin
 	peer.stdout = stdout
@@ -160,7 +191,7 @@ func (peer *SSH) Open() error {
 	if cfg.Verbose {
 		stderr, err := session.StderrPipe()
 		if err != nil {
-			fmt.Println("failed to get stderr pipe:", err)
+			fmt.Fprintln(os.Stderr, "failed to get stderr pipe:", err)
 			return err
 		}
 		go func() {
@@ -184,12 +215,3 @@ func (peer *SSH) Read(p []byte) (n int, err error) {
 func (peer *SSH) Write(p []byte) (n int, err error) {
 	return peer.stdin.Write(p)
 }
-
-func (peer *SSH) ReadFrom(r io.Reader) (n int64, err error) {
-	return io.Copy(peer.stdin, r)
-}
-
-func (peer *SSH) WriteTo(w io.Writer) (n int64, err error) {
-	return io.Copy(w, peer.stdout)
-}
-

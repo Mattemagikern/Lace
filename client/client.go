@@ -1,88 +1,69 @@
 package client
 
 import (
+	"errors"
 	"fmt"
-	"log/slog"
-	"path"
+	"os"
 	"path/filepath"
 	"sort"
-	"time"
 
 	"github.com/mattemagikern/lace/files"
+	"github.com/mattemagikern/lace/protocol"
 )
 
-type Client struct {
-	root        string
-	remote_root string
-
-	ws           *WorkSet
-	st           *Status
-	index        files.FileIndex
-	remote_index files.FileIndex
+type side struct {
+	index   files.FileIndex
+	err     error
+	missing bool
 }
 
-func NewClient(root, remote_root string, ws *WorkSet, ignore []string, st *Status) (*Client, error) {
-	logger := slog.Default()
+type Client struct {
+	ws     *WorkSet
+	st     *Status
+	local  side
+	remote side
+}
+
+func NewClient(localRoot, remoteRoot string, ws *WorkSet, ignore []string, st *Status) (*Client, error) {
 	ig, err := files.NewMatcher(ignore)
 	if err != nil {
 		return nil, err
 	}
-	c := &Client{
-		root:        root,
-		remote_root: remote_root,
-		ws:          ws,
-		st:          st,
-	}
+	ws.localRoot, ws.remoteRoot = localRoot, remoteRoot
+	c := &Client{ws: ws, st: st}
 
-	st.Set("Connecting...")
-	stop, watch := make(chan struct{}), make(chan struct{})
-	go func() {
-		defer close(watch)
-		select {
-		case <-ws.Connected():
-			if ws.ConnError() != nil {
-				st.Set("Connection failed")
-			} else {
-				st.Set("Indexing...")
-			}
-		case <-stop:
-		}
-	}()
-	defer func() {
-		close(stop)
-		<-watch
-	}()
+	st.Set("Indexing...")
 
-	res := make(chan *files.FileIndex, 1)
+	res := make(chan *protocol.IndexReply, 1)
 	go func() {
-		if err := ws.RequestIndex(c.remote_root, ignore, res); err != nil {
+		if err := ws.submit(&indexOp{ignore: ignore, res: res}); err != nil {
 			res <- nil
 		}
 	}()
 
-	logger.Info(fmt.Sprintf("local index start:%v\n", time.Now()))
-	c.index, err = files.MakeIndex(c.root, ig)
-	if err != nil {
-		c.index = make(files.FileIndex)
-	}
-	logger.Info(fmt.Sprintf("local index end:%v\n", time.Now()))
+	c.local.index, c.local.err = files.MakeIndex(localRoot, ig)
+	c.local.missing = files.Missing(c.local.index, c.local.err)
 
-	var remote_index *files.FileIndex
+	var reply *protocol.IndexReply
 	select {
-	case remote_index = <-res:
-	case <-ws.Done():
+	case reply = <-res:
+	case <-ws.done:
 		select {
-		case remote_index = <-res:
+		case reply = <-res:
 		default:
 		}
 	}
-	if remote_index == nil {
-		if cerr := ws.ConnError(); cerr != nil {
-			return nil, fmt.Errorf("failed to connect: %w", cerr)
-		}
+	if reply == nil {
 		return nil, fmt.Errorf("Failed to get remote index")
 	}
-	c.remote_index = *remote_index
+	if err := reply.Index.Validate(); err != nil {
+		return nil, fmt.Errorf("remote index rejected: %w", err)
+	}
+	ws.remoteRoot = reply.Root
+	c.remote = side{index: reply.Index, missing: reply.Missing}
+	if reply.Err != "" {
+		c.remote.err = errors.New(reply.Err)
+	}
 	return c, nil
 }
 
@@ -95,83 +76,141 @@ func sortedKeys(idx files.FileIndex) []string {
 	return keys
 }
 
-func (c *Client) Push() error {
+const createDirPerm = 0755
+
+type entry struct {
+	path string
+	meta files.MetaData
+}
+
+func splitPhases(changed, dst files.FileIndex) (entries, links, chmods []entry) {
+	implied := make(map[string]bool)
+	for p, m := range changed {
+		if d := filepath.Dir(p); d != p && !m.IsSymlink() {
+			implied[d] = true
+		}
+	}
+	var dirs []entry
+	for _, p := range sortedKeys(changed) {
+		m := changed[p]
+		switch {
+		case m.IsSymlink():
+			links = append(links, entry{p, m})
+		case m.IsDir():
+			d, inDst := dst[p]
+			inDst = inDst && d.IsDir()
+			create := !inDst && !implied[p] || inDst && d.Mode.Perm()&0200 == 0
+			if perm := m.Mode.Perm(); perm != 0 && (perm != createDirPerm || inDst && !create) {
+				chmods = append(chmods, entry{p, m})
+			}
+			if create {
+				m.Mode = m.Mode&^os.ModePerm | createDirPerm
+				dirs = append(dirs, entry{p, m})
+			}
+		default:
+			entries = append(entries, entry{p, m})
+		}
+	}
+	sort.SliceStable(entries, func(i, j int) bool { return entries[i].meta.Size > entries[j].meta.Size })
+	return append(entries, dirs...), links, chmods
+}
+
+func coveredBy(idx files.FileIndex, p string) bool {
+	for d := filepath.Dir(p); d != "." && d != p; d = filepath.Dir(d) {
+		if _, ok := idx[d]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Client) submit(e entry, push bool) error {
+	switch {
+	case push:
+		return c.ws.submit(&writeOp{path: e.path, meta: e.meta})
+	case e.meta.IsDir() || e.meta.IsSymlink():
+		return c.ws.submit(&localOp{path: e.path, meta: e.meta})
+	}
+	return c.ws.submit(&readOp{path: e.path, meta: e.meta})
+}
+
+func (c *Client) transfer(src, dst files.FileIndex, push bool) error {
 	c.st.Set("Comparing...")
-	changed, deleted := files.FilterFiles(c.index, c.remote_index)
+	changed, deleted := files.FilterFiles(src, dst)
 	c.st.Clear()
 	fmt.Printf("Changed files: %d, Deleted files: %d \n", len(changed), len(deleted))
 	if (len(changed) + len(deleted)) == 0 {
 		return nil
 	}
 
-	c.st.Set("Deleting...")
-	for _, path := range sortedKeys(deleted) {
-		if err := c.ws.DeleteFile(filepath.Join(c.remote_root, path), true); err != nil {
-			return err
+	needBarrier := false
+	var del []string
+	for _, p := range sortedKeys(deleted) {
+		if !coveredBy(deleted, p) {
+			del = append(del, p)
 		}
 	}
-	c.st.Clear()
-
-	byteCount := 0
-	for _, k := range changed {
-		byteCount += int(k.Size)
-	}
-
-	if byteCount == 0 {
-		return nil
-	}
-
-	progress := newProgressBar(byteCount, "Upload progress:")
-	for _, p := range sortedKeys(changed) {
-		meta := changed[p]
-		err := c.ws.WriteFile(meta,
-			filepath.Join(c.root, p),
-			path.Join(c.remote_root, p),
-			progress)
+	if len(del) > 0 {
+		c.st.Set("Deleting...")
+		err := c.ws.deleteFiles(del, push)
+		c.st.Clear()
 		if err != nil {
 			return err
 		}
+		needBarrier = true
 	}
 
+	entries, links, chmods := splitPhases(changed, dst)
+	var byteCount int64
+	for _, e := range entries {
+		if e.meta.Mode.IsRegular() {
+			byteCount += e.meta.Size
+		}
+	}
+	label := "Download progress:"
+	if push {
+		label = "Upload progress:"
+	}
+
+	for _, phase := range [][]entry{entries, links, chmods} {
+		if len(phase) == 0 {
+			continue
+		}
+		if needBarrier {
+			if err := c.ws.Barrier(); err != nil {
+				return err
+			}
+		}
+		needBarrier = true
+		if c.ws.progress == nil && byteCount > 0 {
+			c.ws.progress = newProgressBar(byteCount, label)
+		}
+		for _, e := range phase {
+			if err := c.submit(e, push); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 
+func (c *Client) Push() error {
+	return c.sync(&c.local, &c.remote, c.ws.localRoot, true)
+}
+
 func (c *Client) Pull() error {
-	c.st.Set("Comparing...")
-	changed, deleted := files.FilterFiles(c.remote_index, c.index)
-	c.st.Clear()
-	fmt.Printf("Changed files: %d, Deleted files: %d \n", len(changed), len(deleted))
-	if (len(changed) + len(deleted)) == 0 {
-		return nil
-	}
+	return c.sync(&c.remote, &c.local, c.ws.remoteRoot, false)
+}
 
-	c.st.Set("Deleting...")
-	for _, p := range sortedKeys(deleted) {
-		if err := c.ws.DeleteFile(filepath.Join(c.root, p), false); err != nil {
-			return err
-		}
+func (c *Client) sync(src, dst *side, srcRoot string, push bool) error {
+	if src.missing {
+		return fmt.Errorf("source path does not exist: %s", srcRoot)
 	}
-	c.st.Clear()
-
-	byteCount := 0
-	for _, k := range changed {
-		byteCount += int(k.Size)
+	if src.err != nil {
+		return fmt.Errorf("source index incomplete, refusing to sync: %w", src.err)
 	}
-	if byteCount == 0 {
-		return nil
+	if dst.err != nil && !dst.missing {
+		fmt.Fprintf(os.Stderr, "warning: destination index incomplete: %v\n", dst.err)
 	}
-
-	progress := newProgressBar(byteCount, "Download progress:")
-	for _, p := range sortedKeys(changed) {
-		meta := changed[p]
-		err := c.ws.ReadFile(meta,
-			filepath.Join(c.root, p),
-			filepath.Join(c.remote_root, p),
-			progress)
-		if err != nil {
-			return err
-		}
-	}
-
-	return nil
+	return c.transfer(src.index, dst.index, push)
 }

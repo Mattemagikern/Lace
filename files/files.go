@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const copyBufSize = 1 << 20
@@ -47,30 +49,6 @@ func (m *MkdirCache) Ensure(dir string) error {
 	return nil
 }
 
-func MakeMetaData(path string) (MetaData, error) {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return MetaData{}, err
-	}
-
-	var link string
-	if info.Mode()&os.ModeSymlink != 0 {
-		link, err = os.Readlink(path)
-		if err != nil {
-			return MetaData{}, err
-		}
-	}
-
-	return MetaData{
-		Path:  path,
-		Size:  info.Size(),
-		Mode:  info.Mode(),
-		IsDir: info.IsDir(),
-		Time:  info.ModTime().Unix(),
-		Link:  link,
-	}, nil
-}
-
 func StreamExact(dst io.Writer, src io.Reader, size int64) error {
 	bufp := getBuf()
 	defer putBuf(bufp)
@@ -85,7 +63,7 @@ func StreamExact(dst io.Writer, src io.Reader, size int64) error {
 }
 
 func WriteFile(path string, metadata *MetaData, content io.Reader, mkdir *MkdirCache, dryrun bool) error {
-	if metadata.IsDir {
+	if metadata.IsDir() {
 		if dryrun {
 			return nil
 		}
@@ -96,13 +74,26 @@ func WriteFile(path string, metadata *MetaData, content io.Reader, mkdir *MkdirC
 		if err := os.MkdirAll(path, mode); err != nil {
 			return err
 		}
+		info, err := os.Lstat(path)
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("not a directory: %s", path)
+		}
 		return os.Chmod(path, mode)
 	}
-	if metadata.Mode&os.ModeSymlink != 0 {
+	if metadata.IsSymlink() {
 		if dryrun {
 			return nil
 		}
-		_ = os.Remove(path)
+		err := os.Symlink(metadata.Link, path)
+		if !os.IsExist(err) {
+			return err
+		}
+		if err := os.Remove(path); err != nil {
+			return err
+		}
 		return os.Symlink(metadata.Link, path)
 	}
 
@@ -126,11 +117,12 @@ func WriteFile(path string, metadata *MetaData, content io.Reader, mkdir *MkdirC
 
 	var f *os.File
 	if setupErr == nil {
+		const flags = os.O_CREATE | os.O_WRONLY | os.O_TRUNC | unix.O_NOFOLLOW
 		var err error
-		f, err = os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, metadata.Mode.Perm())
+		f, err = os.OpenFile(path, flags, metadata.Mode.Perm())
 		if err != nil && os.IsPermission(err) {
 			os.Chmod(path, 0644)
-			f, err = os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, metadata.Mode.Perm())
+			f, err = os.OpenFile(path, flags, metadata.Mode.Perm())
 		}
 		if err != nil {
 			setupErr = fmt.Errorf("failed to open: %w", err)
@@ -146,12 +138,14 @@ func WriteFile(path string, metadata *MetaData, content io.Reader, mkdir *MkdirC
 
 	if _, err := io.CopyBuffer(f, body, buf); err != nil {
 		f.Close()
+		if _, derr := io.CopyBuffer(io.Discard, body, buf); derr != nil {
+			return fmt.Errorf("write error %v, drain: %w", err, derr)
+		}
 		return fmt.Errorf("write error: %w", err)
 	}
 
-	mtime := time.Unix(metadata.Time, 0)
-	f.Close()
-	os.Chtimes(path, mtime, mtime)
-	os.Chmod(path, metadata.Mode)
-	return nil
+	mtime := unix.NsecToTimeval(time.Unix(metadata.Time, 0).UnixNano())
+	unix.Futimes(int(f.Fd()), []unix.Timeval{mtime, mtime})
+	f.Chmod(metadata.Mode)
+	return f.Close()
 }

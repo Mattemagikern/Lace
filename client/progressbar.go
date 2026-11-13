@@ -7,12 +7,12 @@ import (
 	"github.com/schollz/progressbar/v3"
 )
 
-func newProgressBar(bytes int, desc string) *progressbar.ProgressBar {
-	return progressbar.NewOptions(
+func newProgressBar(bytes int64, desc string) *progressbar.ProgressBar {
+	return progressbar.NewOptions64(
 		bytes,
 		progressbar.OptionSetDescription(desc),
 		progressbar.OptionSetWriter(os.Stderr),
-	
+
 		progressbar.OptionShowBytes(true),
 		progressbar.OptionShowTotalBytes(true),
 		progressbar.OptionSetPredictTime(true),
@@ -28,6 +28,6 @@ func newProgressBar(bytes int, desc string) *progressbar.ProgressBar {
 			SaucerPadding: " ",
 			BarStart:      "[",
 			BarEnd:        "]",
-			}),
-		)
+		}),
+	)
 }

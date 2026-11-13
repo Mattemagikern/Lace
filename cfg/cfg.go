@@ -36,6 +36,9 @@ func Make() ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse flags: %v", err)
 	}
+	if Jobs < 1 {
+		return nil, fmt.Errorf("--jobs must be at least 1, got %d", Jobs)
+	}
 	return args, nil
 }
 
@@ -44,6 +47,13 @@ func PrintHelpAndExit() {
 	for _, line := range f.Help() {
 		fmt.Println("\t" + strings.Join(line[:], ", "))
 	}
-	fmt.Println("Version: ", VERSION)
+	fmt.Println("Version: ", VersionString())
 	os.Exit(0)
+}
+
+func VersionString() string {
+	if TIME == "" {
+		return VERSION
+	}
+	return VERSION + " @ " + TIME
 }

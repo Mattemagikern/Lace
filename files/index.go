@@ -1,23 +1,28 @@
 package files
 
 import (
+	"errors"
+	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"sync"
 
 	"github.com/vmihailenco/msgpack/v5"
 )
 
 type MetaData struct {
-	Path  string
-	Size  int64
-	Mode  os.FileMode
-	IsDir bool
-	Time  int64
-	Link  string
+	Size int64
+	Mode os.FileMode
+	Time int64
+	Link string
 }
+
+func (m MetaData) IsDir() bool     { return m.Mode.IsDir() }
+func (m MetaData) IsSymlink() bool { return m.Mode&os.ModeSymlink != 0 }
 
 type FileIndex map[string]MetaData
 
@@ -25,7 +30,13 @@ func (idx FileIndex) EncodeMsgpack(enc *msgpack.Encoder) error {
 	if err := enc.EncodeMapLen(len(idx)); err != nil {
 		return err
 	}
-	for path, m := range idx {
+	paths := make([]string, 0, len(idx))
+	for path := range idx {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	for _, path := range paths {
+		m := idx[path]
 		if err := enc.EncodeString(path); err != nil {
 			return err
 		}
@@ -78,52 +89,52 @@ func (idx *FileIndex) DecodeMsgpack(dec *msgpack.Decoder) error {
 		if err != nil {
 			return err
 		}
-		fm := os.FileMode(mode)
-		out[path] = MetaData{
-			Path:  path,
-			Size:  size,
-			Mode:  fm,
-			IsDir: fm.IsDir(),
-			Time:  t,
-			Link:  link,
-		}
+		out[path] = MetaData{Size: size, Mode: os.FileMode(mode), Time: t, Link: link}
 	}
 	*idx = out
 	return nil
 }
 
-func emitEntry(root, path string, d fs.DirEntry, out chan<- MetaData) error {
-	rel, _ := filepath.Rel(root, path)
-	info, err := d.Info()
-	if err != nil {
-		return err
+func transferable(mode os.FileMode) bool {
+	return mode.IsDir() || mode.IsRegular() || mode&os.ModeSymlink != 0
+}
+
+func metaFromInfo(path string, info fs.FileInfo) MetaData {
+	m := MetaData{Size: info.Size(), Mode: info.Mode(), Time: info.ModTime().Unix()}
+	if m.IsSymlink() {
+		m.Link, _ = os.Readlink(path)
 	}
-	link := ""
-	if info.Mode()&os.ModeSymlink != 0 {
-		link, _ = os.Readlink(path)
-	}
-	out <- MetaData{
-		Path:  rel,
-		Size:  info.Size(),
-		Mode:  info.Mode(),
-		IsDir: d.IsDir(),
-		Time:  info.ModTime().Unix(),
-		Link:  link,
-	}
-	return nil
+	return m
+}
+
+type entry struct {
+	path string
+	meta MetaData
 }
 
 type walkState struct {
 	root     string
 	ig       *Matcher
-	out      chan<- MetaData
+	out      chan<- []entry
 	sem      chan struct{}
 	wg       sync.WaitGroup
 	errMu    sync.Mutex
 	firstErr error
 }
 
+func (s *walkState) rel(path string) string {
+	n := len(s.root)
+	if len(path) > n+1 && path[:n] == s.root && os.IsPathSeparator(path[n]) {
+		return path[n+1:]
+	}
+	rel, _ := filepath.Rel(s.root, path)
+	return rel
+}
+
 func (s *walkState) fail(err error) {
+	if errors.Is(err, fs.ErrNotExist) {
+		return
+	}
 	s.errMu.Lock()
 	if s.firstErr == nil {
 		s.firstErr = err
@@ -140,16 +151,23 @@ func (s *walkState) walk(dir string) {
 		return
 	}
 
+	batch := make([]entry, 0, len(entries))
 	for _, e := range entries {
 		path := filepath.Join(dir, e.Name())
-		rel, _ := filepath.Rel(s.root, path)
+		rel := s.rel(path)
 		if s.ig.Match(filepath.ToSlash(rel), e.IsDir()) {
 			continue
 		}
-		if err := emitEntry(s.root, path, e, s.out); err != nil {
+		info, err := e.Info()
+		if err != nil {
 			s.fail(err)
 			continue
 		}
+		if !transferable(info.Mode()) {
+			slog.Default().Info("skipping special file", "path", path, "mode", info.Mode())
+			continue
+		}
+		batch = append(batch, entry{rel, metaFromInfo(path, info)})
 		if e.IsDir() {
 			s.wg.Add(1)
 			select {
@@ -163,33 +181,33 @@ func (s *walkState) walk(dir string) {
 			}
 		}
 	}
+	if len(batch) > 0 {
+		s.out <- batch
+	}
 }
 
 func MakeIndex(root string, ig *Matcher) (FileIndex, error) {
-	root = ExpandPath(root)
-	idx := make(FileIndex)
+	root = filepath.Clean(root)
 
 	info, err := os.Lstat(root)
 	if err != nil {
 		return nil, err
 	}
+	if !transferable(info.Mode()) {
+		return nil, fmt.Errorf("%s: unsupported file type %v", root, info.Mode().Type())
+	}
 	if !info.IsDir() {
+		idx := make(FileIndex)
 		if !ig.Match(".", false) {
-			out := make(chan MetaData, 1)
-			go func() {
-				defer close(out)
-				emitEntry(root, root, fs.FileInfoToDirEntry(info), out)
-			}()
-			for m := range out {
-				idx[m.Path] = m
-			}
+			idx["."] = metaFromInfo(root, info)
 		}
 		return idx, nil
 	}
 
-	idx["."] = MetaData{Path: ".", IsDir: true, Mode: os.ModeDir}
+	idx := make(FileIndex, 4096)
+	idx["."] = metaFromInfo(root, info)
 
-	out := make(chan MetaData, 1024)
+	out := make(chan []entry, 256)
 	s := &walkState{
 		root: root,
 		ig:   ig,
@@ -205,11 +223,31 @@ func MakeIndex(root string, ig *Matcher) (FileIndex, error) {
 		close(out)
 	}()
 
-	for m := range out {
-		idx[m.Path] = m
+	for batch := range out {
+		for _, e := range batch {
+			idx[e.path] = e.meta
+		}
 	}
 
 	return idx, s.firstErr
+}
+
+func Missing(idx FileIndex, err error) bool {
+	return idx == nil && errors.Is(err, fs.ErrNotExist)
+}
+
+func (idx FileIndex) Validate() error {
+	for key := range idx {
+		if key != "." && !filepath.IsLocal(key) {
+			return fmt.Errorf("unsafe path in index: %q", key)
+		}
+		for dir := filepath.Dir(key); dir != "." && dir != key; dir = filepath.Dir(dir) {
+			if parent, ok := idx[dir]; ok && parent.IsSymlink() {
+				return fmt.Errorf("path %q lies under symlink %q", key, dir)
+			}
+		}
+	}
+	return nil
 }
 
 func FilterFiles(src, dst FileIndex) (changed, deleted FileIndex) {
@@ -221,12 +259,16 @@ func FilterFiles(src, dst FileIndex) (changed, deleted FileIndex) {
 		switch {
 		case !exists:
 			changed[path] = srcInfo
-		case srcInfo.Mode&os.ModeSymlink != 0 && srcInfo.Link == dstInfo.Link:
-		case srcInfo.IsDir != dstInfo.IsDir:
+		case srcInfo.Mode.Type() != dstInfo.Mode.Type():
 			changed[path] = srcInfo
-		case srcInfo.IsDir && srcInfo.Mode != dstInfo.Mode:
+			deleted[path] = dstInfo
+		case srcInfo.IsSymlink():
+			if srcInfo.Link != dstInfo.Link {
+				changed[path] = srcInfo
+			}
+		case srcInfo.Mode != dstInfo.Mode:
 			changed[path] = srcInfo
-		case !srcInfo.IsDir && (srcInfo.Size != dstInfo.Size || srcInfo.Time != dstInfo.Time):
+		case !srcInfo.IsDir() && (srcInfo.Size != dstInfo.Size || srcInfo.Time != dstInfo.Time):
 			changed[path] = srcInfo
 		}
 	}

@@ -18,7 +18,7 @@ type LocalExec struct {
 	stdout io.ReadCloser
 }
 
-func NewPipe(path, command string) myexec.Pipe {
+func NewPipe(_, command string) myexec.Pipe {
 	return &LocalExec{
 		command: command,
 	}
@@ -53,16 +53,8 @@ func (peer *LocalExec) Read(p []byte) (n int, err error) {
 	return peer.stdout.Read(p)
 }
 
-func (peer *LocalExec) ReadFrom(r io.Reader) (n int64, err error) {
-	return io.Copy(peer.stdin, r)
-}
-
 func (peer *LocalExec) Write(p []byte) (n int, err error) {
 	return peer.stdin.Write(p)
-}
-
-func (peer *LocalExec) WriteTo(p io.Writer) (n int64, err error) {
-	return io.Copy(p, peer.stdout)
 }
 
 func (peer *LocalExec) Close() error {
