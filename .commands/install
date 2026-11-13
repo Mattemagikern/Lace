@@ -10,9 +10,8 @@ fi
 flags="-X github.com/mattemagikern/lace/cfg.TIME=${TIME} \
 -X github.com/mattemagikern/lace/cfg.VERSION=${VERSION} -s -w"
 
-go build -ldflags="$flags"
-
 if [ $# -eq 0 ]; then
+    go build -ldflags="$flags"
     mkdir -p ~/.local/bin
     mv lace ~/.local/bin/
     exit 0
@@ -20,6 +19,29 @@ fi
 
 REMOTE=$1
 DEST=${2:-/usr/local/bin/lace}
+
+read -r os arch < <(ssh "$REMOTE" uname -sm)
+
+case "$os" in
+    Linux) goos=linux ;;
+    Darwin) goos=darwin ;;
+    FreeBSD) goos=freebsd ;;
+    *) echo "Unsupported OS: $os" >&2; exit 1 ;;
+esac
+
+goarm=
+case "$arch" in
+    x86_64|amd64) goarch=amd64 ;;
+    aarch64|arm64) goarch=arm64 ;;
+    armv7*) goarch=arm goarm=7 ;;
+    armv6*) goarch=arm goarm=6 ;;
+    i386|i686) goarch=386 ;;
+    riscv64) goarch=riscv64 ;;
+    *) echo "Unsupported architecture: $arch" >&2; exit 1 ;;
+esac
+
+echo "Building lace for ${goos}/${goarch}${goarm:+v$goarm}"
+GOOS=$goos GOARCH=$goarch GOARM=$goarm go build -ldflags="$flags"
 
 echo "Installing lace to ${REMOTE}:${DEST}"
 scp lace "${REMOTE}:/tmp/lace.$$"

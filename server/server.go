@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"os"
 	"time"
 
+	"github.com/mattemagikern/lace/cfg"
 	"github.com/mattemagikern/lace/exec"
 	"github.com/mattemagikern/lace/files"
 	"github.com/mattemagikern/lace/protocol"
@@ -16,23 +16,23 @@ import (
 type handler func(payload interface{}) error
 
 type Server struct {
-	dry_run  bool
 	c        *protocol.Connection
-	mkdir    files.MkdirCache
+	applier  files.Applier
 	handlers map[protocol.MessageType]handler
 }
 
 func NewServer(p exec.Pipe, dry_run bool) *Server {
 	s := &Server{
-		c:       protocol.NewConnection(p),
-		dry_run: dry_run,
+		c: protocol.NewConnection(p),
 	}
+	s.applier.DryRun = dry_run
 	s.handlers = map[protocol.MessageType]handler{
 		protocol.TypeIndex:  s.handleIndex,
 		protocol.TypeWrite:  s.handleWrite,
 		protocol.TypeRead:   s.handleRead,
 		protocol.TypeDelete: s.handleDelete,
 		protocol.TypeSync:   s.handleSync,
+		protocol.TypeFlush:  s.handleFlush,
 	}
 	return s
 }
@@ -40,6 +40,9 @@ func NewServer(p exec.Pipe, dry_run bool) *Server {
 func (w *Server) Server() error {
 	logger := slog.Default()
 	defer w.c.Close()
+	if err := w.c.AcceptHandshake(cfg.VERSION); err != nil {
+		return fmt.Errorf("handshake: %w", err)
+	}
 	for {
 		ty, payload, err := w.c.ReadMessage()
 		if err != nil {
@@ -63,15 +66,18 @@ func (w *Server) Server() error {
 func (w *Server) handleIndex(payload interface{}) error {
 	logger := slog.Default()
 	logger.Info(fmt.Sprintf("Index request received:%v", time.Now()))
-	idx := payload.(*protocol.IndexPayload)
-	ig, err := files.NewMatcher(idx.Ignore)
-	if err != nil {
-		logger.Error(fmt.Sprintf("invalid ignore pattern: %v", err))
-		idx.Index = make(files.FileIndex)
-	} else {
-		idx.Index, _ = files.MakeIndex(idx.Root, ig)
+	req := payload.(*protocol.IndexRequest)
+	reply := &protocol.IndexReply{Root: files.ExpandPath(req.Root)}
+	ig, err := files.NewMatcher(req.Ignore)
+	if err == nil {
+		reply.Index, err = files.MakeIndex(reply.Root, ig)
 	}
-	if err := w.c.SendMessage(protocol.TypeIndex, idx); err != nil {
+	if err != nil {
+		logger.Error(fmt.Sprintf("index %s: %v", reply.Root, err))
+		reply.Err = err.Error()
+		reply.Missing = files.Missing(reply.Index, err)
+	}
+	if err := w.c.SendMessage(protocol.TypeIndexReply, reply); err != nil {
 		logger.Error(fmt.Sprintf("send index response: %v", err))
 		return err
 	}
@@ -80,40 +86,29 @@ func (w *Server) handleIndex(payload interface{}) error {
 
 func (w *Server) handleWrite(payload interface{}) error {
 	wp := payload.(*protocol.WritePayload)
-	path := files.ExpandPath(wp.MetaData.Path)
-	slog.Default().Info(fmt.Sprintf("[%s]: %d %d", path, wp.MetaData.Size, wp.MetaData.Mode))
-	if err := files.WriteFile(path, &wp.MetaData, w.c, &w.mkdir, w.dry_run); err != nil {
-		slog.Default().Error(fmt.Sprintf("write %s: %v", path, err))
-	}
+	w.applier.Write(wp.Path, &wp.Meta, w.c)
 	return nil
 }
 
 func (w *Server) handleRead(payload interface{}) error {
-	rp := payload.(*protocol.ReadPayload)
-	path := files.ExpandPath(rp.Path)
-	meta, err := files.MakeMetaData(path)
-	if err != nil {
-		return fmt.Errorf("metadata %s: %w", path, err)
+	path := payload.(*protocol.ReadPayload).Path
+	err := w.c.SendFile(path, path, nil)
+	if errors.Is(err, protocol.ErrLocalFile) {
+		slog.Default().Error(fmt.Sprintf("read %s: %v", path, err))
+		return w.c.SendError(path, err)
 	}
-	meta.Path = rp.Path
-	if err := w.c.SendFile(path, meta, nil); err != nil {
-		return fmt.Errorf("send %s: %w", path, err)
-	}
+	return err
+}
+
+func (w *Server) handleFlush(payload interface{}) error {
 	return w.c.Flush()
 }
 
 func (w *Server) handleDelete(payload interface{}) error {
-	dp := payload.(*protocol.DeletePayload)
-	slog.Default().Info(fmt.Sprintf("Delete: %v", dp.Path))
-	if w.dry_run {
-		return nil
-	}
-	if err := os.RemoveAll(files.ExpandPath(dp.Path)); err != nil {
-		return fmt.Errorf("delete %s: %w", dp.Path, err)
-	}
+	w.applier.Delete(payload.(*protocol.DeletePayload).Paths)
 	return nil
 }
 
 func (w *Server) handleSync(payload interface{}) error {
-	return w.c.SendMessage(protocol.TypeSyncAck, &protocol.SyncPayload{Time: time.Now()})
+	return w.c.SendMessage(protocol.TypeSyncAck, &protocol.SyncAckPayload{Failures: w.applier.Failures()})
 }

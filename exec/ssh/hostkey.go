@@ -140,6 +140,47 @@ func removeKnownHostsLines(want []knownhosts.KnownKey) error {
 	return nil
 }
 
+type probeKey struct{}
+
+func (probeKey) Type() string                        { return "lace-probe" }
+func (probeKey) Marshal() []byte                     { return []byte("lace-probe") }
+func (probeKey) Verify([]byte, *ssh.Signature) error { return errors.New("probe key") }
+
+func knownKeyTypes(address string) map[string]bool {
+	hostKeyMu.Lock()
+	cb := hostKeyCallback
+	hostKeyMu.Unlock()
+	if cb == nil {
+		return nil
+	}
+	var ke *knownhosts.KeyError
+	if !errors.As(cb(address, &net.TCPAddr{IP: net.IPv4zero}, probeKey{}), &ke) {
+		return nil
+	}
+	types := make(map[string]bool)
+	for _, k := range ke.Want {
+		types[k.Key.Type()] = true
+	}
+	if types[ssh.KeyAlgoRSA] {
+		types[ssh.KeyAlgoRSASHA512] = true
+		types[ssh.KeyAlgoRSASHA256] = true
+	}
+	return types
+}
+
+func hostKeyAlgorithms(address string, supported []string) []string {
+	known := knownKeyTypes(address)
+	var first, rest []string
+	for _, a := range supported {
+		if known[a] {
+			first = append(first, a)
+		} else {
+			rest = append(rest, a)
+		}
+	}
+	return append(first, rest...)
+}
+
 func verifyingHostKeyCallback() (ssh.HostKeyCallback, error) {
 	hostKeyMu.Lock()
 	defer hostKeyMu.Unlock()

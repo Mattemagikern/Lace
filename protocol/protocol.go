@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"time"
+	"syscall"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/vmihailenco/msgpack/v5"
@@ -21,45 +21,64 @@ var ErrLocalFile = errors.New("local file error")
 type MessageType uint16
 
 const (
-	TypeIndex   MessageType = 0x01
-	TypeWrite   MessageType = 0x02
-	TypeRead    MessageType = 0x03
-	TypeDelete  MessageType = 0x04
-	TypeSync    MessageType = 0x05
-	TypeSyncAck MessageType = 0x06
+	TypeIndex      MessageType = 0x01
+	TypeWrite      MessageType = 0x02
+	TypeRead       MessageType = 0x03
+	TypeDelete     MessageType = 0x04
+	TypeSync       MessageType = 0x05
+	TypeSyncAck    MessageType = 0x06
+	TypeFlush      MessageType = 0x07
+	TypeHello      MessageType = 0x08
+	TypeIndexReply MessageType = 0x09
 )
 
 const maxPayloadSize = 1 << 30
 
 type WritePayload struct {
-	MetaData files.MetaData
+	Path string
+	Meta files.MetaData
+	Err  string
 }
 
 type DeletePayload struct {
-	Path string
+	Paths []string
 }
 
 type ReadPayload struct {
 	Path string
 }
 
-type IndexPayload struct {
+type IndexRequest struct {
 	Root   string
 	Ignore []string
-	Index  files.FileIndex
 }
 
-type SyncPayload struct {
-	Time time.Time
+type IndexReply struct {
+	Root    string
+	Index   files.FileIndex
+	Err     string
+	Missing bool
+}
+
+type FlushPayload struct{}
+
+type HelloPayload struct {
+	Version string
+}
+
+type SyncPayload struct{}
+
+type SyncAckPayload struct {
+	Failures int64
 }
 
 type Connection struct {
-	pipe exec.Pipe
-	enc  *zstd.Encoder
-	dec  *zstd.Decoder
+	enc *zstd.Encoder
+	dec *zstd.Decoder
 
 	sendBuf bytes.Buffer
 	readBuf []byte
+	msgEnc  *msgpack.Encoder
 }
 
 func NewConnection(pipe exec.Pipe) *Connection {
@@ -68,9 +87,9 @@ func NewConnection(pipe exec.Pipe) *Connection {
 		zstd.WithEncoderConcurrency(1))
 	dec, _ := zstd.NewReader(pipe, zstd.WithDecoderConcurrency(1))
 	return &Connection{
-		pipe: pipe,
-		enc:  enc,
-		dec:  dec,
+		enc:    enc,
+		dec:    dec,
+		msgEnc: msgpack.NewEncoder(nil),
 	}
 }
 
@@ -110,7 +129,8 @@ func (c *Connection) SendMessageNoFlush(msgType MessageType, payload interface{}
 	var header [6]byte
 	c.sendBuf.Write(header[:])
 
-	if err := msgpack.NewEncoder(&c.sendBuf).Encode(payload); err != nil {
+	c.msgEnc.Reset(&c.sendBuf)
+	if err := c.msgEnc.Encode(payload); err != nil {
 		return fmt.Errorf("encode payload: %w", err)
 	}
 
@@ -130,12 +150,15 @@ func (c *Connection) SendMessage(msgType MessageType, payload interface{}) error
 }
 
 var payloadFactories = map[MessageType]func() any{
-	TypeWrite:   func() any { return &WritePayload{} },
-	TypeDelete:  func() any { return &DeletePayload{} },
-	TypeRead:    func() any { return &ReadPayload{} },
-	TypeIndex:   func() any { return &IndexPayload{} },
-	TypeSync:    func() any { return &SyncPayload{} },
-	TypeSyncAck: func() any { return &SyncPayload{} },
+	TypeWrite:      func() any { return &WritePayload{} },
+	TypeDelete:     func() any { return &DeletePayload{} },
+	TypeRead:       func() any { return &ReadPayload{} },
+	TypeIndex:      func() any { return &IndexRequest{} },
+	TypeIndexReply: func() any { return &IndexReply{} },
+	TypeSync:       func() any { return &SyncPayload{} },
+	TypeSyncAck:    func() any { return &SyncAckPayload{} },
+	TypeFlush:      func() any { return &FlushPayload{} },
+	TypeHello:      func() any { return &HelloPayload{} },
 }
 
 func (c *Connection) ReadMessage() (MessageType, interface{}, error) {
@@ -154,12 +177,16 @@ func (c *Connection) ReadMessage() (MessageType, interface{}, error) {
 	return msgType, p, nil
 }
 
-func (c *Connection) SendFile(localPath string, meta files.MetaData, progress io.Writer) error {
-	if meta.IsDir || (meta.Mode&os.ModeSymlink) != 0 {
-		return c.SendMessageNoFlush(TypeWrite, &WritePayload{MetaData: meta})
-	}
+func (c *Connection) SendMeta(path string, meta files.MetaData) error {
+	return c.SendMessageNoFlush(TypeWrite, &WritePayload{Path: path, Meta: meta})
+}
 
-	f, err := os.Open(localPath)
+func (c *Connection) SendError(path string, err error) error {
+	return c.SendMessageNoFlush(TypeWrite, &WritePayload{Path: path, Err: err.Error()})
+}
+
+func (c *Connection) SendFile(localPath, remotePath string, progress io.Writer) error {
+	f, err := os.OpenFile(localPath, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return fmt.Errorf("%w: open %s: %w", ErrLocalFile, localPath, err)
 	}
@@ -169,9 +196,11 @@ func (c *Connection) SendFile(localPath string, meta files.MetaData, progress io
 	if err != nil {
 		return fmt.Errorf("%w: stat %s: %w", ErrLocalFile, localPath, err)
 	}
-	meta.Size = info.Size()
-
-	if err := c.SendMessageNoFlush(TypeWrite, &WritePayload{MetaData: meta}); err != nil {
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: %s is not a regular file", ErrLocalFile, localPath)
+	}
+	meta := files.MetaData{Size: info.Size(), Mode: info.Mode(), Time: info.ModTime().Unix()}
+	if err := c.SendMessageNoFlush(TypeWrite, &WritePayload{Path: remotePath, Meta: meta}); err != nil {
 		return err
 	}
 
@@ -182,21 +211,21 @@ func (c *Connection) SendFile(localPath string, meta files.MetaData, progress io
 	return files.StreamExact(dst, f, meta.Size)
 }
 
-func (c *Connection) Sync() error {
-	if err := c.SendMessage(TypeSync, SyncPayload{Time: time.Now()}); err != nil {
-		return err
+func (c *Connection) Sync() (int64, error) {
+	if err := c.SendMessage(TypeSync, &SyncPayload{}); err != nil {
+		return 0, err
 	}
 
-	ty, _, err := c.ReadMessage()
+	ty, payload, err := c.ReadMessage()
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	if ty != TypeSyncAck {
-		return fmt.Errorf("expected SYNC ACK, got %v", ty)
+		return 0, fmt.Errorf("expected SYNC ACK, got %v", ty)
 	}
 
-	return nil
+	return payload.(*SyncAckPayload).Failures, nil
 }
 
 func (c *Connection) Close() error {

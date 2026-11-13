@@ -18,7 +18,6 @@ import (
 )
 
 type SSHConfig struct {
-	Host         []string
 	HostName     string
 	User         string
 	Port         string
@@ -77,10 +76,8 @@ func parseSSHConfig(sshconfig []byte) (map[string]*SSHConfig, error) {
 
 		switch key {
 		case "host":
-			current = &SSHConfig{
-				Host: strings.Fields(value),
-			}
-			for _, h := range current.Host {
+			current = &SSHConfig{}
+			for _, h := range strings.Fields(value) {
 				configs[h] = current
 			}
 		default:
@@ -111,42 +108,42 @@ func parseSSHConfig(sshconfig []byte) (map[string]*SSHConfig, error) {
 
 func readSSHConfigFile() ([]byte, error) {
 	file, err := os.ReadFile(filepath.Join(os.Getenv("HOME"), ".ssh", "config"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
 	return file, nil
 }
 
-func passwordCallbackPrompt(prompt string) ssh.AuthMethod {
-	var once sync.Once
-	var pw string
-	var pwErr error
+var (
+	promptMu  sync.Mutex
+	passwords = map[string]string{}
+)
 
-	cb := func() (string, error) {
-		once.Do(func() {
-			// Print prompt and read without echo
-			fmt.Fprint(os.Stderr, prompt)
-			b, err := term.ReadPassword(int(os.Stdin.Fd()))
-			fmt.Fprintln(os.Stderr) // newline after the prompt
-			if err != nil {
-				pwErr = err
-				return
-			}
-			pw = string(b)
-			for i := range b {
-				b[i] = 0
-			}
-		})
-		if pwErr != nil {
-			return "", pwErr
+func passwordAuth(cfg *ssh.ClientConfig, remote string) ssh.AuthMethod {
+	return ssh.PasswordCallback(func() (string, error) {
+		promptMu.Lock()
+		defer promptMu.Unlock()
+		key := cfg.User + "@" + remote
+		if pw, ok := passwords[key]; ok {
+			return pw, nil
 		}
-		if pw == "" {
+		fmt.Fprintf(os.Stderr, "%s's password: ", key)
+		b, err := term.ReadPassword(int(os.Stdin.Fd()))
+		fmt.Fprintln(os.Stderr)
+		if err != nil {
+			return "", err
+		}
+		if len(b) == 0 {
 			return "", errors.New("empty password")
 		}
+		pw := string(b)
+		clear(b)
+		passwords[key] = pw
 		return pw, nil
-	}
-
-	return ssh.PasswordCallback(cb)
+	})
 }
 
 func getConfigs() (map[string]*SSHConfig, error) {
@@ -203,7 +200,7 @@ func proxyChain(hostAddress string) ([]hop, error) {
 		}
 		user, host, port := parseSSHAddr(entry)
 		remote := expandHostAddress(host, port)
-		cfg, err := MakeSSHConfig(host)
+		cfg, err := MakeSSHConfig(host, remote)
 		if err != nil {
 			return nil, err
 		}
@@ -220,7 +217,7 @@ var (
 	fastMacs    = []string{ssh.HMACSHA256ETM, ssh.HMACSHA512ETM}
 )
 
-func MakeSSHConfig(hostAddress string) (*ssh.ClientConfig, error) {
+func MakeSSHConfig(hostAddress, remote string) (*ssh.ClientConfig, error) {
 	configs, err := getConfigs()
 	if err != nil {
 		return nil, err
@@ -230,9 +227,10 @@ func MakeSSHConfig(hostAddress string) (*ssh.ClientConfig, error) {
 	if err != nil {
 		return nil, fmt.Errorf("host key verification setup failed: %w", err)
 	}
+	hostKeyAlgos := hostKeyAlgorithms(remote, algorithms.HostKeys)
 	if conf, ok := configs[hostAddress]; ok {
 		sshConfig := &ssh.ClientConfig{
-			HostKeyAlgorithms: algorithms.HostKeys,
+			HostKeyAlgorithms: hostKeyAlgos,
 			Config: ssh.Config{
 				KeyExchanges: algorithms.KeyExchanges,
 				Ciphers:      fastCiphers,
@@ -254,15 +252,16 @@ func MakeSSHConfig(hostAddress string) (*ssh.ClientConfig, error) {
 		sshConfig.HostKeyCallback = hostKeyCB
 		return sshConfig, nil
 	}
-	return &ssh.ClientConfig{
+	sshConfig := &ssh.ClientConfig{
 		HostKeyCallback:   hostKeyCB,
 		User:              os.Getenv("USER"),
-		Auth:              append(defaultKeys(), passwordCallbackPrompt("Password: ")),
-		HostKeyAlgorithms: algorithms.HostKeys,
+		HostKeyAlgorithms: hostKeyAlgos,
 		Config: ssh.Config{
 			KeyExchanges: algorithms.KeyExchanges,
 			Ciphers:      fastCiphers,
 			MACs:         fastMacs,
 		},
-	}, nil
+	}
+	sshConfig.Auth = append(defaultKeys(), passwordAuth(sshConfig, remote))
+	return sshConfig, nil
 }
