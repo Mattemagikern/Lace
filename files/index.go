@@ -1,6 +1,7 @@
 package files
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -8,10 +9,12 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"sort"
+	"slices"
+	"strings"
 	"sync"
 
 	"github.com/vmihailenco/msgpack/v5"
+	"golang.org/x/sys/unix"
 )
 
 type MetaData struct {
@@ -24,98 +27,215 @@ type MetaData struct {
 func (m MetaData) IsDir() bool     { return m.Mode.IsDir() }
 func (m MetaData) IsSymlink() bool { return m.Mode&os.ModeSymlink != 0 }
 
-type FileIndex map[string]MetaData
+type Entry struct {
+	Path string
+	Meta MetaData
+}
+
+type FileIndex []Entry
+
+func (idx FileIndex) Root() MetaData {
+	if len(idx) == 0 {
+		return MetaData{}
+	}
+	return idx[0].Meta
+}
+
+func comparePaths(a, b string) int {
+	switch {
+	case a == b:
+		return 0
+	case a == ".":
+		return -1
+	case b == ".":
+		return 1
+	}
+	for i := 0; i < len(a) && i < len(b); i++ {
+		switch {
+		case a[i] == b[i]:
+		case a[i] == '/':
+			return -1
+		case b[i] == '/':
+			return 1
+		default:
+			return cmp.Compare(a[i], b[i])
+		}
+	}
+	return cmp.Compare(len(a), len(b))
+}
+
+var modeBits = []struct {
+	os   os.FileMode
+	wire uint64
+}{
+	{os.ModeSticky, unix.S_ISVTX},
+	{os.ModeSetgid, unix.S_ISGID},
+	{os.ModeSetuid, unix.S_ISUID},
+	{os.ModeDir, 1 << 12},
+	{os.ModeSymlink, 1 << 13},
+}
+
+func unixPerm(m os.FileMode) uint32 {
+	return uint32(packMode(m) & 0o7777)
+}
+
+func metaFromStat(st *unix.Stat_t) MetaData {
+	v := uint64(st.Mode & 0o7777)
+	switch st.Mode & unix.S_IFMT {
+	case unix.S_IFDIR:
+		v |= 1 << 12
+	case unix.S_IFLNK:
+		v |= 1 << 13
+	}
+	m := MetaData{Size: int64(st.Size), Mode: unpackMode(v), Time: int64(st.Mtim.Sec)}
+	if t := st.Mode & unix.S_IFMT; t != unix.S_IFREG && t != unix.S_IFDIR && t != unix.S_IFLNK {
+		m.Mode |= os.ModeIrregular
+	}
+	return m
+}
+
+func lstatAt(dirfd int, name, path string) (MetaData, error) {
+	var st unix.Stat_t
+	if err := unix.Fstatat(dirfd, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return MetaData{}, &fs.PathError{Op: "lstat", Path: path, Err: err}
+	}
+	m := metaFromStat(&st)
+	if m.IsSymlink() {
+		var err error
+		if m.Link, err = os.Readlink(path); err != nil {
+			return m, err
+		}
+	}
+	return m, nil
+}
+
+func packMode(m os.FileMode) uint64 {
+	v := uint64(m.Perm())
+	for _, b := range modeBits {
+		if m&b.os != 0 {
+			v |= b.wire
+		}
+	}
+	return v
+}
+
+func unpackMode(v uint64) os.FileMode {
+	m := os.FileMode(v) & os.ModePerm
+	for _, b := range modeBits {
+		if v&b.wire != 0 {
+			m |= b.os
+		}
+	}
+	return m
+}
+
+func sharedPrefix(a, b string) int {
+	n := 0
+	for n < len(a) && n < len(b) && a[n] == b[n] {
+		n++
+	}
+	return n
+}
 
 func (idx FileIndex) EncodeMsgpack(enc *msgpack.Encoder) error {
-	if err := enc.EncodeMapLen(len(idx)); err != nil {
+	if err := enc.EncodeArrayLen(len(idx)); err != nil {
 		return err
 	}
-	paths := make([]string, 0, len(idx))
-	for path := range idx {
-		paths = append(paths, path)
-	}
-	sort.Strings(paths)
-	for _, path := range paths {
-		m := idx[path]
-		if err := enc.EncodeString(path); err != nil {
+	prev, prevTime := "", int64(0)
+	for _, e := range idx {
+		p, m := e.Path, e.Meta
+		n := sharedPrefix(prev, p)
+		err := errors.Join(
+			enc.EncodeUint(uint64(n)),
+			enc.EncodeString(p[n:]),
+			enc.EncodeUint(packMode(m.Mode)),
+			enc.EncodeInt(m.Time-prevTime),
+		)
+		switch {
+		case m.IsSymlink():
+			err = errors.Join(err, enc.EncodeString(m.Link))
+		case !m.IsDir():
+			err = errors.Join(err, enc.EncodeInt(m.Size))
+		}
+		if err != nil {
 			return err
 		}
-		if err := enc.EncodeArrayLen(4); err != nil {
-			return err
-		}
-		if err := enc.EncodeInt(m.Size); err != nil {
-			return err
-		}
-		if err := enc.EncodeUint(uint64(m.Mode)); err != nil {
-			return err
-		}
-		if err := enc.EncodeInt(m.Time); err != nil {
-			return err
-		}
-		if err := enc.EncodeString(m.Link); err != nil {
-			return err
-		}
+		prev, prevTime = p, m.Time
 	}
 	return nil
 }
 
 func (idx *FileIndex) DecodeMsgpack(dec *msgpack.Decoder) error {
-	n, err := dec.DecodeMapLen()
+	n, err := dec.DecodeArrayLen()
 	if err != nil {
 		return err
 	}
-	out := make(FileIndex, n)
+	out := make(FileIndex, 0, max(n, 0))
+	prev, prevTime := "", int64(0)
 	for range n {
-		path, err := dec.DecodeString()
+		shared, err := dec.DecodeUint64()
 		if err != nil {
 			return err
 		}
-		if _, err := dec.DecodeArrayLen(); err != nil {
-			return err
+		if shared > uint64(len(prev)) {
+			return fmt.Errorf("corrupt index: prefix %d longer than %q", shared, prev)
 		}
-		size, err := dec.DecodeInt64()
+		suffix, err := dec.DecodeString()
 		if err != nil {
 			return err
 		}
-		mode, err := dec.DecodeUint32()
+		mode, err := dec.DecodeUint64()
 		if err != nil {
 			return err
 		}
-		t, err := dec.DecodeInt64()
+		dt, err := dec.DecodeInt64()
 		if err != nil {
 			return err
 		}
-		link, err := dec.DecodeString()
+		m := MetaData{Mode: unpackMode(mode), Time: prevTime + dt}
+		switch {
+		case m.IsSymlink():
+			m.Link, err = dec.DecodeString()
+		case !m.IsDir():
+			m.Size, err = dec.DecodeInt64()
+		}
 		if err != nil {
 			return err
 		}
-		out[path] = MetaData{Size: size, Mode: os.FileMode(mode), Time: t, Link: link}
+		prev, prevTime = prev[:shared]+suffix, m.Time
+		out = append(out, Entry{prev, m})
 	}
 	*idx = out
 	return nil
+}
+
+func (idx FileIndex) Sub(name string) FileIndex {
+	var out FileIndex
+	prefix := name + "/"
+	for _, e := range idx {
+		switch {
+		case e.Path == name:
+			out = append(out, Entry{".", e.Meta})
+		case strings.HasPrefix(e.Path, prefix):
+			out = append(out, Entry{e.Path[len(prefix):], e.Meta})
+		}
+	}
+	return out
 }
 
 func transferable(mode os.FileMode) bool {
 	return mode.IsDir() || mode.IsRegular() || mode&os.ModeSymlink != 0
 }
 
-func metaFromInfo(path string, info fs.FileInfo) MetaData {
-	m := MetaData{Size: info.Size(), Mode: info.Mode(), Time: info.ModTime().Unix()}
-	if m.IsSymlink() {
-		m.Link, _ = os.Readlink(path)
-	}
-	return m
-}
-
-type entry struct {
-	path string
-	meta MetaData
+type dirBatch struct {
+	dir     string
+	entries []Entry
 }
 
 type walkState struct {
 	root     string
 	ig       *Matcher
-	out      chan<- []entry
+	out      chan<- dirBatch
 	sem      chan struct{}
 	wg       sync.WaitGroup
 	errMu    sync.Mutex
@@ -145,30 +265,38 @@ func (s *walkState) fail(err error) {
 func (s *walkState) walk(dir string) {
 	defer s.wg.Done()
 
-	entries, err := os.ReadDir(dir)
+	fd, err := openRaw(dir, unix.O_RDONLY|unix.O_DIRECTORY, 0)
 	if err != nil {
 		s.fail(err)
 		return
 	}
+	f := os.NewFile(uintptr(fd), dir)
+	defer f.Close()
+	entries, err := f.ReadDir(-1)
+	if err != nil {
+		s.fail(err)
+		return
+	}
+	slices.SortFunc(entries, func(a, b fs.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
 
-	batch := make([]entry, 0, len(entries))
+	batch := make([]Entry, 0, len(entries))
 	for _, e := range entries {
 		path := filepath.Join(dir, e.Name())
 		rel := s.rel(path)
 		if s.ig.Match(filepath.ToSlash(rel), e.IsDir()) {
 			continue
 		}
-		info, err := e.Info()
+		meta, err := lstatAt(int(fd), e.Name(), path)
 		if err != nil {
 			s.fail(err)
 			continue
 		}
-		if !transferable(info.Mode()) {
-			slog.Default().Info("skipping special file", "path", path, "mode", info.Mode())
+		if !transferable(meta.Mode) {
+			slog.Default().Info("skipping special file", "path", path, "mode", meta.Mode)
 			continue
 		}
-		batch = append(batch, entry{rel, metaFromInfo(path, info)})
-		if e.IsDir() {
+		batch = append(batch, Entry{rel, meta})
+		if meta.IsDir() {
 			s.wg.Add(1)
 			select {
 			case s.sem <- struct{}{}:
@@ -182,32 +310,26 @@ func (s *walkState) walk(dir string) {
 		}
 	}
 	if len(batch) > 0 {
-		s.out <- batch
+		s.out <- dirBatch{s.rel(dir), batch}
 	}
 }
 
 func MakeIndex(root string, ig *Matcher) (FileIndex, error) {
 	root = filepath.Clean(root)
 
-	info, err := os.Lstat(root)
+	meta, err := lstatAt(unix.AT_FDCWD, root, root)
 	if err != nil {
 		return nil, err
 	}
-	if !transferable(info.Mode()) {
-		return nil, fmt.Errorf("%s: unsupported file type %v", root, info.Mode().Type())
+	if !transferable(meta.Mode) {
+		return nil, fmt.Errorf("%s: unsupported file type %v", root, meta.Mode.Type())
 	}
-	if !info.IsDir() {
-		idx := make(FileIndex)
-		if !ig.Match(".", false) {
-			idx["."] = metaFromInfo(root, info)
-		}
-		return idx, nil
+	rootEntry := Entry{".", meta}
+	if !meta.IsDir() {
+		return FileIndex{rootEntry}, nil
 	}
 
-	idx := make(FileIndex, 4096)
-	idx["."] = metaFromInfo(root, info)
-
-	out := make(chan []entry, 256)
+	out := make(chan dirBatch, 256)
 	s := &walkState{
 		root: root,
 		ig:   ig,
@@ -223,12 +345,25 @@ func MakeIndex(root string, ig *Matcher) (FileIndex, error) {
 		close(out)
 	}()
 
-	for batch := range out {
-		for _, e := range batch {
-			idx[e.path] = e.meta
-		}
+	batches := make(map[string][]Entry)
+	n := 1
+	for b := range out {
+		batches[b.dir] = b.entries
+		n += len(b.entries)
 	}
 
+	idx := make(FileIndex, 0, n)
+	idx = append(idx, rootEntry)
+	var emit func(dir string)
+	emit = func(dir string) {
+		for _, e := range batches[dir] {
+			idx = append(idx, e)
+			if e.Meta.IsDir() {
+				emit(e.Path)
+			}
+		}
+	}
+	emit(".")
 	return idx, s.firstErr
 }
 
@@ -237,45 +372,78 @@ func Missing(idx FileIndex, err error) bool {
 }
 
 func (idx FileIndex) Validate() error {
-	for key := range idx {
-		if key != "." && !filepath.IsLocal(key) {
-			return fmt.Errorf("unsafe path in index: %q", key)
+	link := ""
+	for i, e := range idx {
+		switch {
+		case i == 0 && e.Path != ".":
+			return fmt.Errorf("index does not start at its root: %q", e.Path)
+		case i > 0 && (e.Path == "." || !filepath.IsLocal(e.Path)):
+			return fmt.Errorf("unsafe path in index: %q", e.Path)
+		case i > 0 && comparePaths(idx[i-1].Path, e.Path) >= 0:
+			return fmt.Errorf("index out of order at %q", e.Path)
+		case link != "" && strings.HasPrefix(e.Path, link):
+			return fmt.Errorf("path %q lies under symlink %q", e.Path, strings.TrimSuffix(link, "/"))
 		}
-		for dir := filepath.Dir(key); dir != "." && dir != key; dir = filepath.Dir(dir) {
-			if parent, ok := idx[dir]; ok && parent.IsSymlink() {
-				return fmt.Errorf("path %q lies under symlink %q", key, dir)
-			}
+		if e.Meta.IsSymlink() {
+			link = e.Path + "/"
 		}
 	}
 	return nil
 }
 
-func FilterFiles(src, dst FileIndex) (changed, deleted FileIndex) {
-	changed = make(FileIndex)
-	deleted = make(FileIndex)
+type Change struct {
+	Entry
+	Old *MetaData
+}
 
-	for path, srcInfo := range src {
-		dstInfo, exists := dst[path]
+type Diff struct {
+	Changed  []Change
+	Replaced []string
+	Removed  []string
+	Deleted  int
+}
+
+func differs(s, d MetaData) bool {
+	if s.IsSymlink() {
+		return s.Link != d.Link
+	}
+	return s.Mode != d.Mode || !s.IsDir() && (s.Size != d.Size || s.Time != d.Time)
+}
+
+func Compare(src, dst FileIndex) Diff {
+	var d Diff
+	gone := ""
+	for i, j := 0, 0; i < len(src) || j < len(dst); {
+		c := -1
 		switch {
-		case !exists:
-			changed[path] = srcInfo
-		case srcInfo.Mode.Type() != dstInfo.Mode.Type():
-			changed[path] = srcInfo
-			deleted[path] = dstInfo
-		case srcInfo.IsSymlink():
-			if srcInfo.Link != dstInfo.Link {
-				changed[path] = srcInfo
+		case i == len(src):
+			c = 1
+		case j < len(dst):
+			c = comparePaths(src[i].Path, dst[j].Path)
+		}
+		switch {
+		case c < 0:
+			d.Changed = append(d.Changed, Change{Entry: src[i]})
+			i++
+		case c > 0:
+			d.Deleted++
+			if p := dst[j].Path; gone == "" || !strings.HasPrefix(p, gone) {
+				d.Removed = append(d.Removed, p)
+				gone = p + "/"
 			}
-		case srcInfo.Mode != dstInfo.Mode:
-			changed[path] = srcInfo
-		case !srcInfo.IsDir() && (srcInfo.Size != dstInfo.Size || srcInfo.Time != dstInfo.Time):
-			changed[path] = srcInfo
+			j++
+		case src[i].Meta.Mode.Type() != dst[j].Meta.Mode.Type():
+			d.Deleted++
+			d.Replaced = append(d.Replaced, src[i].Path)
+			gone = src[i].Path + "/"
+			d.Changed = append(d.Changed, Change{src[i], &dst[j].Meta})
+			i, j = i+1, j+1
+		default:
+			if differs(src[i].Meta, dst[j].Meta) {
+				d.Changed = append(d.Changed, Change{src[i], &dst[j].Meta})
+			}
+			i, j = i+1, j+1
 		}
 	}
-	for path, dstInfo := range dst {
-		if _, exists := src[path]; !exists {
-			deleted[path] = dstInfo
-		}
-	}
-	return changed, deleted
+	return d
 }

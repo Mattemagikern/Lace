@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
-	"syscall"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/vmihailenco/msgpack/v5"
@@ -35,9 +33,10 @@ const (
 const maxPayloadSize = 1 << 30
 
 type WritePayload struct {
-	Path string
-	Meta files.MetaData
-	Err  string
+	Path  string
+	Meta  files.MetaData
+	Err   string
+	Chmod bool
 }
 
 type DeletePayload struct {
@@ -185,22 +184,17 @@ func (c *Connection) SendError(path string, err error) error {
 	return c.SendMessageNoFlush(TypeWrite, &WritePayload{Path: path, Err: err.Error()})
 }
 
-func (c *Connection) SendFile(localPath, remotePath string, progress io.Writer) error {
-	f, err := os.OpenFile(localPath, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+func (c *Connection) SendFile(localPath, remotePath string, chmod bool, progress io.Writer) error {
+	f, meta, err := files.OpenRead(localPath)
 	if err != nil {
-		return fmt.Errorf("%w: open %s: %w", ErrLocalFile, localPath, err)
+		return fmt.Errorf("%w: %w", ErrLocalFile, err)
 	}
 	defer f.Close()
 
-	info, err := f.Stat()
-	if err != nil {
-		return fmt.Errorf("%w: stat %s: %w", ErrLocalFile, localPath, err)
-	}
-	if !info.Mode().IsRegular() {
+	if !meta.Mode.IsRegular() {
 		return fmt.Errorf("%w: %s is not a regular file", ErrLocalFile, localPath)
 	}
-	meta := files.MetaData{Size: info.Size(), Mode: info.Mode(), Time: info.ModTime().Unix()}
-	if err := c.SendMessageNoFlush(TypeWrite, &WritePayload{Path: remotePath, Meta: meta}); err != nil {
+	if err := c.SendMessageNoFlush(TypeWrite, &WritePayload{Path: remotePath, Meta: meta, Chmod: chmod}); err != nil {
 		return err
 	}
 

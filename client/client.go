@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 
@@ -11,7 +12,7 @@ import (
 	"github.com/mattemagikern/lace/protocol"
 )
 
-type side struct {
+type Side struct {
 	index   files.FileIndex
 	err     error
 	missing bool
@@ -20,15 +21,20 @@ type side struct {
 type Client struct {
 	ws     *WorkSet
 	st     *Status
-	local  side
-	remote side
+	local  Side
+	remote Side
 }
 
-func NewClient(localRoot, remoteRoot string, ws *WorkSet, ignore []string, st *Status) (*Client, error) {
-	ig, err := files.NewMatcher(ignore)
-	if err != nil {
-		return nil, err
-	}
+func StartIndex(root string, ig *files.Matcher) <-chan Side {
+	ch := make(chan Side, 1)
+	go func() {
+		idx, err := files.MakeIndex(root, ig)
+		ch <- Side{index: idx, err: err, missing: files.Missing(idx, err)}
+	}()
+	return ch
+}
+
+func NewClient(localRoot, remoteRoot string, local <-chan Side, ws *WorkSet, ignore []string, st *Status) (*Client, error) {
 	ws.localRoot, ws.remoteRoot = localRoot, remoteRoot
 	c := &Client{ws: ws, st: st}
 
@@ -41,8 +47,7 @@ func NewClient(localRoot, remoteRoot string, ws *WorkSet, ignore []string, st *S
 		}
 	}()
 
-	c.local.index, c.local.err = files.MakeIndex(localRoot, ig)
-	c.local.missing = files.Missing(c.local.index, c.local.err)
+	c.local = <-local
 
 	var reply *protocol.IndexReply
 	select {
@@ -60,120 +65,107 @@ func NewClient(localRoot, remoteRoot string, ws *WorkSet, ignore []string, st *S
 		return nil, fmt.Errorf("remote index rejected: %w", err)
 	}
 	ws.remoteRoot = reply.Root
-	c.remote = side{index: reply.Index, missing: reply.Missing}
+	c.remote = Side{index: reply.Index, missing: reply.Missing}
 	if reply.Err != "" {
 		c.remote.err = errors.New(reply.Err)
 	}
 	return c, nil
 }
 
-func sortedKeys(idx files.FileIndex) []string {
-	keys := make([]string, 0, len(idx))
-	for k := range idx {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
-}
-
 const createDirPerm = 0755
 
-type entry struct {
-	path string
-	meta files.MetaData
-}
-
-func splitPhases(changed, dst files.FileIndex) (entries, links, chmods []entry) {
+func splitPhases(changed []files.Change) (entries, links, chmods []files.Change) {
 	implied := make(map[string]bool)
-	for p, m := range changed {
-		if d := filepath.Dir(p); d != p && !m.IsSymlink() {
+	for _, c := range changed {
+		if d := filepath.Dir(c.Path); d != c.Path && !c.Meta.IsSymlink() {
 			implied[d] = true
 		}
 	}
-	var dirs []entry
-	for _, p := range sortedKeys(changed) {
-		m := changed[p]
-		switch {
+	var dirs []files.Change
+	for _, c := range changed {
+		switch m := c.Meta; {
 		case m.IsSymlink():
-			links = append(links, entry{p, m})
+			links = append(links, c)
 		case m.IsDir():
-			d, inDst := dst[p]
-			inDst = inDst && d.IsDir()
-			create := !inDst && !implied[p] || inDst && d.Mode.Perm()&0200 == 0
+			inDst := c.Old != nil && c.Old.IsDir()
+			create := !inDst && !implied[c.Path] || inDst && c.Old.Mode.Perm()&0200 == 0
 			if perm := m.Mode.Perm(); perm != 0 && (perm != createDirPerm || inDst && !create) {
-				chmods = append(chmods, entry{p, m})
+				chmods = append(chmods, c)
 			}
 			if create {
-				m.Mode = m.Mode&^os.ModePerm | createDirPerm
-				dirs = append(dirs, entry{p, m})
+				c.Meta.Mode = m.Mode&^os.ModePerm | createDirPerm
+				dirs = append(dirs, c)
 			}
 		default:
-			entries = append(entries, entry{p, m})
+			entries = append(entries, c)
 		}
 	}
-	sort.SliceStable(entries, func(i, j int) bool { return entries[i].meta.Size > entries[j].meta.Size })
+	sort.SliceStable(entries, func(i, j int) bool { return entries[i].Meta.Size > entries[j].Meta.Size })
 	return append(entries, dirs...), links, chmods
 }
 
-func coveredBy(idx files.FileIndex, p string) bool {
-	for d := filepath.Dir(p); d != "." && d != p; d = filepath.Dir(d) {
-		if _, ok := idx[d]; ok {
-			return true
-		}
-	}
-	return false
-}
-
-func (c *Client) submit(e entry, push bool) error {
+func (c *Client) submit(e files.Change, push bool) error {
+	chmod := e.Old != nil && e.Old.Mode != e.Meta.Mode
 	switch {
 	case push:
-		return c.ws.submit(&writeOp{path: e.path, meta: e.meta})
-	case e.meta.IsDir() || e.meta.IsSymlink():
-		return c.ws.submit(&localOp{path: e.path, meta: e.meta})
+		return c.ws.submit(&writeOp{path: e.Path, meta: e.Meta, chmod: chmod})
+	case e.Meta.IsDir() || e.Meta.IsSymlink():
+		return c.ws.submit(&localOp{path: e.Path, meta: e.Meta})
 	}
-	return c.ws.submit(&readOp{path: e.path, meta: e.meta})
+	return c.ws.submit(&readOp{path: e.Path, meta: e.Meta, chmod: chmod})
 }
 
 func (c *Client) transfer(src, dst files.FileIndex, push bool) error {
 	c.st.Set("Comparing...")
-	changed, deleted := files.FilterFiles(src, dst)
+	diff := files.Compare(src, dst)
 	c.st.Clear()
-	fmt.Printf("Changed files: %d, Deleted files: %d \n", len(changed), len(deleted))
-	if (len(changed) + len(deleted)) == 0 {
+	fmt.Printf("Changed files: %d, Deleted files: %d \n", len(diff.Changed), diff.Deleted)
+	if len(diff.Changed)+diff.Deleted == 0 {
 		return nil
 	}
 
-	needBarrier := false
-	var del []string
-	for _, p := range sortedKeys(deleted) {
-		if !coveredBy(deleted, p) {
-			del = append(del, p)
-		}
-	}
-	if len(del) > 0 {
-		c.st.Set("Deleting...")
-		err := c.ws.deleteFiles(del, push)
-		c.st.Clear()
-		if err != nil {
-			return err
-		}
-		needBarrier = true
-	}
-
-	entries, links, chmods := splitPhases(changed, dst)
+	entries, links, chmods := splitPhases(diff.Changed)
 	var byteCount int64
 	for _, e := range entries {
-		if e.meta.Mode.IsRegular() {
-			byteCount += e.meta.Size
+		if e.Meta.Mode.IsRegular() {
+			byteCount += e.Meta.Size
 		}
 	}
-	label := "Download progress:"
-	if push {
-		label = "Upload progress:"
+	if byteCount > 0 {
+		label := "Download progress:"
+		if push {
+			label = "Upload progress:"
+		}
+		c.ws.progress = newProgressBar(byteCount, label)
 	}
 
-	for _, phase := range [][]entry{entries, links, chmods} {
-		if len(phase) == 0 {
+	submitAll := func(phase []files.Change) func() error {
+		return func() error {
+			for _, e := range phase {
+				if err := c.submit(e, push); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}
+	deleteAll := func(paths []string) func() error {
+		return func() error { return c.ws.deleteFiles(paths, push) }
+	}
+	phases := []struct {
+		n   int
+		run func() error
+	}{
+		{len(diff.Replaced), deleteAll(diff.Replaced)},
+		{len(entries), submitAll(entries)},
+		{len(links), submitAll(links)},
+		{len(diff.Removed), deleteAll(diff.Removed)},
+		{len(chmods), submitAll(chmods)},
+	}
+
+	needBarrier := false
+	for _, phase := range phases {
+		if phase.n == 0 {
 			continue
 		}
 		if needBarrier {
@@ -182,13 +174,8 @@ func (c *Client) transfer(src, dst files.FileIndex, push bool) error {
 			}
 		}
 		needBarrier = true
-		if c.ws.progress == nil && byteCount > 0 {
-			c.ws.progress = newProgressBar(byteCount, label)
-		}
-		for _, e := range phase {
-			if err := c.submit(e, push); err != nil {
-				return err
-			}
+		if err := phase.run(); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -202,7 +189,7 @@ func (c *Client) Pull() error {
 	return c.sync(&c.remote, &c.local, c.ws.remoteRoot, false)
 }
 
-func (c *Client) sync(src, dst *side, srcRoot string, push bool) error {
+func (c *Client) sync(src, dst *Side, srcRoot string, push bool) error {
 	if src.missing {
 		return fmt.Errorf("source path does not exist: %s", srcRoot)
 	}
@@ -211,6 +198,18 @@ func (c *Client) sync(src, dst *side, srcRoot string, push bool) error {
 	}
 	if dst.err != nil && !dst.missing {
 		fmt.Fprintf(os.Stderr, "warning: destination index incomplete: %v\n", dst.err)
+	}
+	if !src.index.Root().IsDir() && dst.index.Root().IsDir() {
+		name := filepath.Base(srcRoot)
+		dstRoot := &c.ws.localRoot
+		if push {
+			dstRoot = &c.ws.remoteRoot
+		}
+		*dstRoot = path.Join(*dstRoot, name)
+		dst.index = dst.index.Sub(name)
+		if dst.index.Root().IsDir() {
+			return fmt.Errorf("refusing to replace directory %s with a file", *dstRoot)
+		}
 	}
 	return c.transfer(src.index, dst.index, push)
 }

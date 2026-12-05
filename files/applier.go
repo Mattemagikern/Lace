@@ -2,7 +2,6 @@ package files
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -31,9 +30,9 @@ func (a *Applier) Failures() int64 {
 	return a.failures.Load()
 }
 
-func (a *Applier) Write(path string, meta *MetaData, body io.Reader) {
+func (a *Applier) Write(path string, meta *MetaData, chmod bool, body io.Reader) {
 	slog.Default().Info("Write", "path", path, "size", meta.Size, "mode", meta.Mode)
-	if err := WriteFile(path, meta, body, &a.mkdir, a.DryRun); err != nil {
+	if err := WriteFile(path, meta, chmod, body, &a.mkdir, a.DryRun); err != nil {
 		a.Fail("write %s: %v", path, err)
 	}
 }
@@ -56,9 +55,8 @@ func (a *Applier) Delete(paths []string) {
 }
 
 func removeAll(path string) error {
-	err := os.RemoveAll(path)
-	if !errors.Is(err, fs.ErrPermission) {
-		return err
+	if os.RemoveAll(path) == nil {
+		return nil
 	}
 	parent := filepath.Dir(path)
 	if info, serr := os.Stat(parent); serr == nil && info.Mode().Perm()&0200 == 0 {

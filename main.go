@@ -64,7 +64,8 @@ func run() int {
 	slog.SetDefault(logger)
 	syscall.Umask(0)
 
-	if _, err := files.NewMatcher(cfg.Ignore); err != nil {
+	ig, err := files.NewMatcher(cfg.Ignore)
+	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
@@ -123,6 +124,7 @@ func run() int {
 		return 1
 	}
 
+	localIndex := client.StartIndex(local, ig)
 	st := client.NewStatus(os.Stderr)
 	defer st.Clear()
 
@@ -132,7 +134,7 @@ func run() int {
 		fmt.Fprintf(os.Stderr, "failed to connect: %v\n", err)
 		return 1
 	}
-	err = transfer(local, remotePath, push, st)
+	err = transfer(local, remotePath, localIndex, push, st)
 	ws.Close()
 	ws.Wait()
 	st.Clear()
@@ -147,8 +149,8 @@ func run() int {
 	return 0
 }
 
-func transfer(local, remotePath string, push bool, st *client.Status) error {
-	c, err := client.NewClient(local, remotePath, ws, cfg.Ignore, st)
+func transfer(local, remotePath string, localIndex <-chan client.Side, push bool, st *client.Status) error {
+	c, err := client.NewClient(local, remotePath, localIndex, ws, cfg.Ignore, st)
 	if err != nil {
 		return fmt.Errorf("failed to create client: %w", err)
 	}

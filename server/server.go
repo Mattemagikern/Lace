@@ -86,13 +86,13 @@ func (w *Server) handleIndex(payload interface{}) error {
 
 func (w *Server) handleWrite(payload interface{}) error {
 	wp := payload.(*protocol.WritePayload)
-	w.applier.Write(wp.Path, &wp.Meta, w.c)
+	w.applier.Write(wp.Path, &wp.Meta, wp.Chmod, w.c)
 	return nil
 }
 
 func (w *Server) handleRead(payload interface{}) error {
 	path := payload.(*protocol.ReadPayload).Path
-	err := w.c.SendFile(path, path, nil)
+	err := w.c.SendFile(path, path, false, nil)
 	if errors.Is(err, protocol.ErrLocalFile) {
 		slog.Default().Error(fmt.Sprintf("read %s: %v", path, err))
 		return w.c.SendError(path, err)

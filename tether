@@ -1,23 +1,18 @@
 #!/bin/bash
 set -euo pipefail
 
-unset REMOTE TARGET_DIR SYNC LOCAL_DIR IGNORE
-
+unset REMOTE TARGET_DIR LOCAL_DIR IGNORE
 RC="${TETHER_RC:-$(dirname "$(readlink -f "$0")")/.tetherrc}"
-ENV=()
-for v in ${!TETHER_@}; do ENV+=("$v=${!v}"); done
+env=()
+for v in ${!TETHER_@}; do env+=("$v=${!v}"); done
 [[ -f "$RC" ]] && source "$RC"
-for kv in ${ENV[@]+"${ENV[@]}"}; do declare "$kv"; done
+for kv in ${env[@]+"${env[@]}"}; do declare "$kv"; done
 
-SYNC="${TETHER_SYNC:-${SYNC:-lace}}"
 REMOTE="${TETHER_REMOTE:-${REMOTE:-}}"
 TARGET_DIR="${TETHER_TARGET:-${TARGET_DIR:-}}"
-LOCAL_DIR="${TETHER_LOCAL:-${LOCAL_DIR:-./}}"
-
+LOCAL_DIR="${TETHER_LOCAL:-${LOCAL_DIR:-.}}"
 [[ -n "${TETHER_IGNORE:-}" ]] && read -ra IGNORE <<< "$TETHER_IGNORE"
 [[ -v IGNORE ]] || IGNORE=()
-
-REMOTE_PATH="$REMOTE:$TARGET_DIR"
 
 PUSH=true
 PULL=false
@@ -29,8 +24,8 @@ usage() {
 	cat <<EOF
 Usage: tether [options] [--] <command...>
 
-Sync the local tree to a remote build host, run a command there, and
-optionally pull results back.
+Sync the local tree to a remote build host with lace, run a command there,
+and optionally pull results back.
 
 Options are only recognized before the remote command. Everything from
 the first non-flag argument (or after '--') is passed through verbatim.
@@ -49,7 +44,6 @@ this script):
   TETHER_REMOTE   SSH host or alias        (current: $REMOTE)
   TETHER_TARGET   Remote directory         (current: $TARGET_DIR)
   TETHER_LOCAL    Local directory          (current: $LOCAL_DIR)
-  TETHER_SYNC     Sync backend: lace|rsync (current: $SYNC)
   TETHER_IGNORE   Space-separated patterns (current: ${IGNORE[*]-})
 EOF
 }
@@ -69,28 +63,9 @@ while [[ $# -gt 0 ]]; do
 done
 
 sync() {
-	local src="$1" dst="$2" p ign=()
-	case "$SYNC" in
-		lace)
-			src="${src%/}"
-			dst="${dst%/}"
-			for p in ${IGNORE[@]+"${IGNORE[@]}"}; do ign+=(--ignore "$p"); done
-			time lace ${ign[@]+"${ign[@]}"} "$src" "$dst"
-			;;
-		rsync)
-			# rsync needs a trailing slash on src to copy contents
-			# rather than the directory itself.
-			[[ "$src" == */ ]] || src="$src/"
-			for p in ${IGNORE[@]+"${IGNORE[@]}"}; do ign+=(--exclude "$p"); done
-			time rsync -az --delete --inplace \
-				--info=progress2 \
-				${ign[@]+"${ign[@]}"} "$src" "$dst"
-			;;
-		*)
-			echo "tether: unknown TETHER_SYNC backend: $SYNC" >&2
-			exit 2
-			;;
-	esac
+	local ign=() p
+	for p in ${IGNORE[@]+"${IGNORE[@]}"}; do ign+=(--ignore "$p"); done
+	time lace ${ign[@]+"${ign[@]}"} "${1%/}" "${2%/}"
 }
 
 rexec() {
@@ -119,9 +94,7 @@ if [[ ${#missing[@]} -gt 0 ]]; then
 	exit 1
 fi
 
-if $PUSH; then
-	sync "$LOCAL_DIR" "$REMOTE_PATH"
-fi
+$PUSH && sync "$LOCAL_DIR" "$REMOTE:$TARGET_DIR"
 
 if $EXEC; then
 	cmd=$(printf '%q ' "${ARGS[@]}")
@@ -135,5 +108,5 @@ if $EXEC; then
 fi
 
 if $PULL; then
-	sync "$REMOTE_PATH" "$LOCAL_DIR"
+	sync "$REMOTE:$TARGET_DIR" "$LOCAL_DIR"
 fi

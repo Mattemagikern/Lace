@@ -45,8 +45,9 @@ type Op interface {
 }
 
 type writeOp struct {
-	path string
-	meta files.MetaData
+	path  string
+	meta  files.MetaData
+	chmod bool
 }
 
 func (o *writeOp) Execute(w *workerCtx) error {
@@ -55,7 +56,7 @@ func (o *writeOp) Execute(w *workerCtx) error {
 	if o.meta.IsDir() || o.meta.IsSymlink() {
 		err = w.c.SendMeta(remote, o.meta)
 	} else {
-		err = w.c.SendFile(local, remote, w.ws.progressWriter())
+		err = w.c.SendFile(local, remote, o.chmod, w.ws.progressWriter())
 	}
 	if errors.Is(err, protocol.ErrLocalFile) {
 		w.ws.applier.Fail("send %s: %v", local, err)
@@ -70,8 +71,9 @@ func (o *writeOp) Execute(w *workerCtx) error {
 }
 
 type readOp struct {
-	path string
-	meta files.MetaData
+	path  string
+	meta  files.MetaData
+	chmod bool
 }
 
 func (o *readOp) Execute(w *workerCtx) error {
@@ -83,7 +85,7 @@ func (o *readOp) Execute(w *workerCtx) error {
 			return fmt.Errorf("flush read req: %w", err)
 		}
 	}
-	w.pending <- pendingResp{path: o.path, meta: o.meta}
+	w.pending <- pendingResp{path: o.path, meta: o.meta, chmod: o.chmod}
 	return nil
 }
 
@@ -93,7 +95,7 @@ type localOp struct {
 }
 
 func (o *localOp) Execute(w *workerCtx) error {
-	w.ws.applier.Write(w.ws.localPath(o.path), &o.meta, nil)
+	w.ws.applier.Write(w.ws.localPath(o.path), &o.meta, false, nil)
 	return nil
 }
 
@@ -407,6 +409,7 @@ func (ws *WorkSet) Close() {
 type pendingResp struct {
 	path     string
 	meta     files.MetaData
+	chmod    bool
 	indexRes chan *protocol.IndexReply
 	ack      chan struct{}
 }
@@ -446,7 +449,7 @@ func (ws *WorkSet) applyRead(c *protocol.Connection, p pendingResp, wp *protocol
 	if ws.progress != nil {
 		src = io.TeeReader(c, ws.progress)
 	}
-	ws.applier.Write(ws.localPath(p.path), &wp.Meta, src)
+	ws.applier.Write(ws.localPath(p.path), &wp.Meta, p.chmod, src)
 }
 
 func (ws *WorkSet) work(c *protocol.Connection) {
