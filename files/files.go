@@ -121,7 +121,7 @@ func writeDir(path string, mode os.FileMode) error {
 		return err
 	case !info.IsDir():
 		return fmt.Errorf("not a directory: %s", path)
-	case info.Mode().Perm() == mode:
+	case info.Mode()&^os.ModeType == mode:
 		return nil
 	}
 	return os.Chmod(path, mode)
@@ -132,8 +132,8 @@ func WriteFile(path string, metadata *MetaData, chmod bool, content io.Reader, m
 		if dryrun {
 			return nil
 		}
-		mode := metadata.Mode.Perm()
-		if mode == 0 {
+		mode := metadata.Mode &^ os.ModeType
+		if mode.Perm() == 0 {
 			mode = 0755
 		}
 		return writeDir(path, mode)

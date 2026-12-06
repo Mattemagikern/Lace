@@ -89,7 +89,7 @@ func splitPhases(changed []files.Change) (entries, links, chmods []files.Change)
 		case m.IsDir():
 			inDst := c.Old != nil && c.Old.IsDir()
 			create := !inDst && !implied[c.Path] || inDst && c.Old.Mode.Perm()&0200 == 0
-			if perm := m.Mode.Perm(); perm != 0 && (perm != createDirPerm || inDst && !create) {
+			if m.Mode.Perm() != 0 {
 				chmods = append(chmods, c)
 			}
 			if create {
