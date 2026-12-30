@@ -1,7 +1,6 @@
 package ssh
 
 import (
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -99,11 +98,8 @@ func dialChain(remote string, cfg *ssh.ClientConfig, chain []hop) (*ssh.Client, 
 }
 
 type SSH struct {
-	remote  string
+	*endpoint
 	command string
-	ssh_cfg *ssh.ClientConfig
-	chain   []hop
-	err     error
 
 	session *ssh.Session
 	stdin   io.WriteCloser
@@ -142,21 +138,7 @@ func parseSSHAddr(input string) (user, host, port string) {
 }
 
 func NewPipe(target string, command string) exec.Pipe {
-	user, hostAddress, port := parseSSHAddr(target)
-	remote := expandHostAddress(hostAddress, port)
-	cfg, err := MakeSSHConfig(hostAddress, remote)
-	if err == nil && user != "" {
-		cfg.User = user
-	}
-
-	chain, chainErr := proxyChain(hostAddress)
-	return &SSH{
-		ssh_cfg: cfg,
-		remote:  remote,
-		command: command,
-		chain:   chain,
-		err:     errors.Join(err, chainErr),
-	}
+	return &SSH{endpoint: resolve(target), command: command}
 }
 
 func (peer *SSH) Open() error {
@@ -164,7 +146,7 @@ func (peer *SSH) Open() error {
 		return peer.err
 	}
 	shard := int(connSeq.Add(1)-1) % connShards()
-	client, err := sharedClient(peer.remote, peer.ssh_cfg, peer.chain, shard)
+	client, err := sharedClient(peer.remote, peer.cfg, peer.chain, shard)
 	if err != nil {
 		return err
 	}

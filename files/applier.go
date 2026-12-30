@@ -12,7 +12,6 @@ import (
 )
 
 type Applier struct {
-	DryRun   bool
 	mkdir    MkdirCache
 	failures atomic.Int64
 }
@@ -32,7 +31,7 @@ func (a *Applier) Failures() int64 {
 
 func (a *Applier) Write(path string, meta *MetaData, chmod bool, body io.Reader) {
 	slog.Default().Info("Write", "path", path, "size", meta.Size, "mode", meta.Mode)
-	if err := WriteFile(path, meta, chmod, body, &a.mkdir, a.DryRun); err != nil {
+	if err := WriteFile(path, meta, chmod, body, &a.mkdir); err != nil {
 		a.Fail("write %s: %v", path, err)
 	}
 }
@@ -43,9 +42,6 @@ func (a *Applier) Delete(paths []string) {
 		for _, p := range paths {
 			logger.Info("Delete", "path", p)
 		}
-	}
-	if a.DryRun {
-		return
 	}
 	for _, p := range paths {
 		if err := removeAll(p); err != nil {

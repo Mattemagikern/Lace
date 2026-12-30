@@ -112,7 +112,7 @@ func TestCompare(t *testing.T) {
 	src := FileIndex{dir("."), file("a"), dir("d"), file("d/x"), file("f2d"), link("l", "new"), file("new"), newer}
 	dst := FileIndex{dir("."), file("a"), dir("d"), file("d/x"), dir("f2d"), file("f2d/y"), link("l", "old"), dir("old"), dir("old/s"), file("old/s/z"), file("same")}
 
-	d := Compare(src, dst)
+	d := Compare(src, dst, CompareOpts{})
 	var changed []string
 	for _, c := range d.Changed {
 		changed = append(changed, c.Path)
@@ -131,6 +131,28 @@ func TestCompare(t *testing.T) {
 	}
 	if d.Changed[0].Old == nil || !d.Changed[0].Old.IsDir() || d.Changed[2].Old != nil {
 		t.Errorf("unexpected Old metadata: %+v", d.Changed)
+	}
+}
+
+func TestCompareOpts(t *testing.T) {
+	edited, stale := file("edited"), file("stale")
+	edited.Meta.Time, stale.Meta.Time = 2, 0
+	src := FileIndex{dir("."), file("edited"), file("f2d"), file("stale")}
+	dst := FileIndex{dir("."), edited, file("extra"), dir("f2d"), file("f2d/y"), stale}
+
+	d := Compare(src, dst, CompareOpts{Update: true, NoDelete: true})
+	var changed []string
+	for _, c := range d.Changed {
+		changed = append(changed, c.Path)
+	}
+	if want := []string{"f2d", "stale"}; !reflect.DeepEqual(changed, want) {
+		t.Errorf("changed %v, want %v", changed, want)
+	}
+	if want := []string{"f2d"}; !reflect.DeepEqual(d.Replaced, want) {
+		t.Errorf("replaced %v, want %v", d.Replaced, want)
+	}
+	if d.Removed != nil || d.Deleted != 2 {
+		t.Errorf("removed %v, deleted %d, want none and 2", d.Removed, d.Deleted)
 	}
 }
 

@@ -32,7 +32,8 @@ the first non-flag argument (or after '--') is passed through verbatim.
 
 Options:
   --no-push       Skip the push step.
-  --pull          Pull the remote tree back after the command runs.
+  --pull          Pull the remote tree back after the command runs. Local
+                  files that are newer, or missing on the remote, are kept.
   --no-exec       Sync only; do not run a command remotely.
   --detach        Run the remote command inside a detached tmux session.
   -i, --ignore <pat>
@@ -65,7 +66,7 @@ done
 sync() {
 	local ign=() p
 	for p in ${IGNORE[@]+"${IGNORE[@]}"}; do ign+=(--ignore "$p"); done
-	time lace ${ign[@]+"${ign[@]}"} "${1%/}" "${2%/}"
+	time lace ${ign[@]+"${ign[@]}"} "$@"
 }
 
 rexec() {
@@ -94,7 +95,7 @@ if [[ ${#missing[@]} -gt 0 ]]; then
 	exit 1
 fi
 
-$PUSH && sync "$LOCAL_DIR" "$REMOTE:$TARGET_DIR"
+$PUSH && sync "${LOCAL_DIR%/}" "$REMOTE:${TARGET_DIR%/}"
 
 if $EXEC; then
 	cmd=$(printf '%q ' "${ARGS[@]}")
@@ -108,5 +109,5 @@ if $EXEC; then
 fi
 
 if $PULL; then
-	sync "$REMOTE:$TARGET_DIR" "$LOCAL_DIR"
+	sync --update --no-delete "$REMOTE:${TARGET_DIR%/}" "${LOCAL_DIR%/}"
 fi

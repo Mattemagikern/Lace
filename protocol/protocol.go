@@ -62,7 +62,8 @@ type IndexReply struct {
 type FlushPayload struct{}
 
 type HelloPayload struct {
-	Version string
+	Protocol int
+	Build    string
 }
 
 type SyncPayload struct{}

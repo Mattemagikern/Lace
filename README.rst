@@ -26,10 +26,13 @@ Features
   block on a single file.
 - **Local and remote**, transfer between two local paths, push to a remote,
   or pull from one. Remote endpoints use the ``[user@]host[:port]:path``
-  form; ``user`` and ``port`` are optional, and ``host`` may be an alias
-  from ``~/.ssh/config`` (``HostName`` and ``Port`` are honored).
+  form; ``user`` and ``port`` are optional. The host is resolved with
+  ``ssh -G``, so ``~/.ssh/config`` applies as it does for ``ssh``
+  (``HostName``, ``User``, ``Port``, ``IdentityFile``, ``ProxyJump``,
+  including ``Host`` patterns, ``Match`` and ``Include``). Keys from a
+  running ``ssh-agent`` are used as well.
 - **SSH-native**, remote workers are spawned over SSH; no daemon to run.
-- **Dry run**, preview changes without touching the filesystem.
+- **Dry run**, list what would change without transferring anything.
 
 Installation
 ------------
@@ -45,8 +48,8 @@ Build from source:
 This builds ``lace`` with embedded version metadata and installs it to
 ``~/.local/bin/lace``. Make sure that directory is on your ``PATH``.
 
-To use ``lace`` against a remote host, install the same version of the
-binary on that host as well, see `Setting up a Lace server`_ below for
+To use ``lace`` against a remote host, install the binary on that host as
+well, see `Setting up a Lace server`_ below for
 the recommended setup.
 
 Setting up a Lace server
@@ -89,7 +92,9 @@ by hand:
         ssh user@host 'sudo install -m 0755 /tmp/lace /usr/local/bin/lace && rm /tmp/lace'
 
 Subsequent upgrades use the same command. Both ends of the connection
-must run the same Lace version, so keep them in sync.
+must speak the same protocol version (the number printed by
+``lace --version``); builds only need reinstalling on both ends when that
+number changes.
 
 2. Tune ``sshd`` for parallel channels
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -128,7 +133,7 @@ the host:
 ~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Confirm the remote can find ``lace`` on the non-interactive ``PATH`` and
-that the version matches your local install:
+that its protocol number matches your local install:
 
 .. code-block:: bash
 
@@ -148,6 +153,11 @@ The general form is::
 
 Either side may be a local path or a remote of the form
 ``user@host:port:path``. Both sides being remote is not supported.
+
+The destination is made a mirror of the source: files that differ are
+overwritten, and files missing from the source are **deleted**. Use
+``--dryrun`` to preview, ``--no-delete`` to keep extra destination files,
+and ``--update`` to keep destination files that are newer.
 
 Push a directory to a remote host:
 
@@ -175,7 +185,11 @@ Options
 ``-j``, ``--jobs <n>``        Number of concurrent transfer workers.
 ``-i``, ``--ignore <pat>``    Skip paths matching ``pat``. May be given
                               more than once.
-``--dryrun``                  Simulate the transfer; make no changes.
+``-u``, ``--update``          Skip files that are newer on the destination.
+``--no-delete``               Keep destination files that are missing
+                              from the source.
+``--dryrun``                  List what would be written and deleted;
+                              transfer nothing.
 ``--server``                  Run as a server instance (used internally
                               by the client over SSH).
 ``--version``                 Print version and exit.
@@ -216,8 +230,9 @@ workers. Each worker holds an ``exec.Pipe``, either a local pipe
 Server instances speak the same wire protocol as local workers, so the same
 client logic drives both local and remote transfers.
 
-Because the remote side is just ``lace`` invoked with ``--server``, the
-binary on both ends must match, keep them in sync when upgrading.
+Because the remote side is just ``lace`` invoked with ``--server``, both
+ends must speak the same protocol version. The client checks this when it
+connects and tells you when one side needs reinstalling.
 
 Example use cases
 -----------------
@@ -250,4 +265,6 @@ Use ``--pull`` to sync the remote tree back after the command finishes:
         tether --pull make -j8
 
 After the build completes, the updated remote tree (e.g. compiled objects,
-artifacts) is synced back to the local directory.
+artifacts) is synced back to the local directory. The pull runs with
+``--update --no-delete``, so files edited or created locally during the
+build are left alone.

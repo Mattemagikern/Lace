@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 
+	"github.com/mattemagikern/lace/cfg"
 	"github.com/mattemagikern/lace/files"
 	"github.com/mattemagikern/lace/protocol"
 )
@@ -117,10 +118,21 @@ func (c *Client) submit(e files.Change, push bool) error {
 
 func (c *Client) transfer(src, dst files.FileIndex, push bool) error {
 	c.st.Set("Comparing...")
-	diff := files.Compare(src, dst)
+	diff := files.Compare(src, dst, files.CompareOpts{Update: cfg.Update, NoDelete: cfg.NoDelete})
 	c.st.Clear()
+	if cfg.Dryrun {
+		for _, p := range diff.Replaced {
+			fmt.Println("delete", p)
+		}
+		for _, e := range diff.Changed {
+			fmt.Println("write ", e.Path)
+		}
+		for _, p := range diff.Removed {
+			fmt.Println("delete", p)
+		}
+	}
 	fmt.Printf("Changed files: %d, Deleted files: %d \n", len(diff.Changed), diff.Deleted)
-	if len(diff.Changed)+diff.Deleted == 0 {
+	if cfg.Dryrun || len(diff.Changed)+diff.Deleted == 0 {
 		return nil
 	}
 

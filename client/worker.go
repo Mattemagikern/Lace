@@ -314,7 +314,7 @@ func MakeWorkSet(cachesize uint) *WorkSet {
 	}
 }
 
-func (ws *WorkSet) SpawnWorkers(n int, remote, server_command string, pipe func(string, string) exec.Pipe, dryrun bool) error {
+func (ws *WorkSet) SpawnWorkers(n int, remote, server_command string, pipe func(string, string) exec.Pipe) error {
 	logger := slog.Default()
 	logger.Info(fmt.Sprintf("spawning %d workers...", n))
 	connect := func() (exec.Pipe, *protocol.Connection, error) {
@@ -334,7 +334,6 @@ func (ws *WorkSet) SpawnWorkers(n int, remote, server_command string, pipe func(
 	if err != nil {
 		return err
 	}
-	ws.applier.DryRun = dryrun
 	ws.live = 1
 	ws.running = 1
 	ws.connecting = n - 1

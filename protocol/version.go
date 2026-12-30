@@ -1,52 +1,49 @@
 package protocol
 
-import (
-	"fmt"
-	"regexp"
-)
+import "fmt"
 
-var semver = regexp.MustCompile(`^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:[-+].*)?$`)
+const Version = 1
 
-func Compatible(a, b string) bool {
-	ma, mb := semver.FindStringSubmatch(a), semver.FindStringSubmatch(b)
-	if ma == nil || mb == nil {
-		return a == b
-	}
-	return ma[1] == mb[1] && ma[2] == mb[2]
-}
-
-func (c *Connection) Handshake(version string) error {
-	if err := c.SendMessage(TypeHello, &HelloPayload{Version: version}); err != nil {
+func (c *Connection) sendHello(build string) error {
+	if err := c.SendMessage(TypeHello, &HelloPayload{Protocol: Version, Build: build}); err != nil {
 		return fmt.Errorf("send version: %w", err)
-	}
-	ty, payload, err := c.ReadMessage()
-	if err != nil {
-		return fmt.Errorf("no version reply from server, it is likely older than this client (%s): %w", version, err)
-	}
-	if ty != TypeHello {
-		return fmt.Errorf("expected version reply, got message type %d", ty)
-	}
-	remote := payload.(*HelloPayload).Version
-	if !Compatible(version, remote) {
-		return fmt.Errorf("version mismatch: client %q, server %q", version, remote)
 	}
 	return nil
 }
 
-func (c *Connection) AcceptHandshake(version string) error {
+func checkHello(payload any, build string) error {
+	remote := payload.(*HelloPayload)
+	if remote.Protocol != Version {
+		return fmt.Errorf("protocol mismatch: local %d (build %q), remote %d (build %q), reinstall the older side",
+			Version, build, remote.Protocol, remote.Build)
+	}
+	return nil
+}
+
+func (c *Connection) Handshake(build string) error {
+	if err := c.sendHello(build); err != nil {
+		return err
+	}
+	ty, payload, err := c.ReadMessage()
+	if err != nil {
+		return fmt.Errorf("no version reply from server, it is likely older than this client (%s): %w", build, err)
+	}
+	if ty != TypeHello {
+		return fmt.Errorf("expected version reply, got message type %d", ty)
+	}
+	return checkHello(payload, build)
+}
+
+func (c *Connection) AcceptHandshake(build string) error {
 	ty, payload, err := c.ReadMessage()
 	if err != nil {
 		return err
 	}
 	if ty != TypeHello {
-		return fmt.Errorf("client sent message type %d before its version, it is likely older than this server (%s)", ty, version)
+		return fmt.Errorf("client sent message type %d before its version, it is likely older than this server (%s)", ty, build)
 	}
-	remote := payload.(*HelloPayload).Version
-	if err := c.SendMessage(TypeHello, &HelloPayload{Version: version}); err != nil {
-		return fmt.Errorf("send version: %w", err)
+	if err := c.sendHello(build); err != nil {
+		return err
 	}
-	if !Compatible(version, remote) {
-		return fmt.Errorf("version mismatch: server %q, client %q", version, remote)
-	}
-	return nil
+	return checkHello(payload, build)
 }

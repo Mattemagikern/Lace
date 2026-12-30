@@ -17,6 +17,7 @@ import (
 	"github.com/mattemagikern/lace/exec/osexec"
 	"github.com/mattemagikern/lace/exec/ssh"
 	"github.com/mattemagikern/lace/files"
+	"github.com/mattemagikern/lace/protocol"
 	"github.com/mattemagikern/lace/server"
 )
 
@@ -49,7 +50,7 @@ func run() int {
 	}
 
 	if cfg.Version {
-		fmt.Println(cfg.VersionString())
+		fmt.Println(cfg.VersionString(), "protocol", protocol.Version)
 		return 0
 	}
 
@@ -72,12 +73,11 @@ func run() int {
 
 	if cfg.Dryrun {
 		logger.Info("performing dry run...")
-		server_command += " --dryrun"
 	}
 
 	if cfg.Server {
 		logger.Info("starting server instance...")
-		w := server.NewServer(exec.NewStdPipe(), cfg.Dryrun)
+		w := server.NewServer(exec.NewStdPipe())
 		if err := w.Server(); err != nil {
 			logger.Error(fmt.Sprintf("%v", err))
 			return 1
@@ -129,7 +129,7 @@ func run() int {
 	defer st.Clear()
 
 	st.Set("Connecting...")
-	if err := ws.SpawnWorkers(cfg.Jobs, remote, server_command, pipe, cfg.Dryrun); err != nil {
+	if err := ws.SpawnWorkers(cfg.Jobs, remote, server_command, pipe); err != nil {
 		st.Clear()
 		fmt.Fprintf(os.Stderr, "failed to connect: %v\n", err)
 		return 1

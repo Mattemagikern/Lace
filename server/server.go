@@ -21,11 +21,10 @@ type Server struct {
 	handlers map[protocol.MessageType]handler
 }
 
-func NewServer(p exec.Pipe, dry_run bool) *Server {
+func NewServer(p exec.Pipe) *Server {
 	s := &Server{
 		c: protocol.NewConnection(p),
 	}
-	s.applier.DryRun = dry_run
 	s.handlers = map[protocol.MessageType]handler{
 		protocol.TypeIndex:  s.handleIndex,
 		protocol.TypeWrite:  s.handleWrite,

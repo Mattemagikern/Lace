@@ -410,7 +410,12 @@ func differs(s, d MetaData) bool {
 	return s.Mode != d.Mode || !s.IsDir() && (s.Size != d.Size || s.Time != d.Time)
 }
 
-func Compare(src, dst FileIndex) Diff {
+type CompareOpts struct {
+	Update   bool
+	NoDelete bool
+}
+
+func Compare(src, dst FileIndex, opt CompareOpts) Diff {
 	var d Diff
 	gone := ""
 	for i, j := 0, 0; i < len(src) || j < len(dst); {
@@ -426,8 +431,12 @@ func Compare(src, dst FileIndex) Diff {
 			d.Changed = append(d.Changed, Change{Entry: src[i]})
 			i++
 		case c > 0:
-			d.Deleted++
-			if p := dst[j].Path; gone == "" || !strings.HasPrefix(p, gone) {
+			p := dst[j].Path
+			switch {
+			case gone != "" && strings.HasPrefix(p, gone):
+				d.Deleted++
+			case !opt.NoDelete:
+				d.Deleted++
 				d.Removed = append(d.Removed, p)
 				gone = p + "/"
 			}
@@ -439,7 +448,9 @@ func Compare(src, dst FileIndex) Diff {
 			d.Changed = append(d.Changed, Change{src[i], &dst[j].Meta})
 			i, j = i+1, j+1
 		default:
-			if differs(src[i].Meta, dst[j].Meta) {
+			s, old := src[i].Meta, dst[j].Meta
+			dstNewer := opt.Update && s.Mode.IsRegular() && old.Time > s.Time
+			if differs(s, old) && !dstNewer {
 				d.Changed = append(d.Changed, Change{src[i], &dst[j].Meta})
 			}
 			i, j = i+1, j+1

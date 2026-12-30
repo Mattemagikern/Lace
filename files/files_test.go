@@ -12,7 +12,7 @@ import (
 func writeTestFile(t *testing.T, path string, mode os.FileMode, chmod bool) {
 	t.Helper()
 	meta := &MetaData{Size: 5, Mode: mode, Time: 1700000000}
-	if err := WriteFile(path, meta, chmod, strings.NewReader("hello"), nil, false); err != nil {
+	if err := WriteFile(path, meta, chmod, strings.NewReader("hello"), nil); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -10,15 +10,17 @@ import (
 )
 
 var (
-	TIME    string = ""
-	VERSION string = ""
-	Version        = false
-	Verbose        = false
-	Server         = false
-	Help           = false
-	Dryrun         = false
-	Jobs           = runtime.NumCPU()
-	Ignore  []string
+	TIME     string = ""
+	VERSION  string = ""
+	Version         = false
+	Verbose         = false
+	Server          = false
+	Help            = false
+	Dryrun          = false
+	Update          = false
+	NoDelete        = false
+	Jobs            = runtime.NumCPU()
+	Ignore   []string
 
 	f = flags.NewFlagSet()
 )
@@ -28,6 +30,8 @@ func Make() ([]string, error) {
 	f.SetFlag(&Verbose, flags.Key{"-v", "--verbose"}, "enables verbose logging")
 	f.SetFlag(&Help, flags.Key{"-h", "--help"}, "Prints this message")
 	f.SetFlag(&Dryrun, flags.Key{"", "--dryrun"}, "performs a dry run, no changes made")
+	f.SetFlag(&Update, flags.Key{"-u", "--update"}, "skip files that are newer on the destination")
+	f.SetFlag(&NoDelete, flags.Key{"", "--no-delete"}, "keep destination files that are missing from the source")
 	f.SetFlag(&Server, flags.Key{"", "--server"}, "starts server instance")
 	f.SetFlag(&Jobs, flags.Key{"-j", "--jobs"}, "number of concurrent file transfers (default numcpu)")
 	f.SetFlag(&Ignore, flags.Key{"-i", "--ignore"}, "skip paths matching pattern (repeatable)")

@@ -1,120 +1,52 @@
 package ssh
 
 import (
-	"bufio"
-	"bytes"
 	"errors"
 	"fmt"
-	"golang.org/x/term"
+	"net"
 	"os"
-	"path/filepath"
+	osexec "os/exec"
+	"slices"
 	"strings"
 	"sync"
-
-	"io/fs"
+	"time"
 
 	"github.com/mattemagikern/lace/files"
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/agent"
+	"golang.org/x/term"
 )
 
-type SSHConfig struct {
-	HostName     string
-	User         string
-	Port         string
-	IdentityFile []string
-	ProxyJump    string
-}
+const dialTimeout = 10 * time.Second
 
-func parseIdentityFiles(identities []string) []ssh.AuthMethod {
-	var authMethods []ssh.AuthMethod
-	for _, file := range identities {
-		keyPath := files.ExpandPath(file)
-		key, err := os.ReadFile(keyPath)
-		if err != nil {
-			continue
-		}
-		signer, err := ssh.ParsePrivateKey(key)
-		if err != nil {
-			continue
-		}
-		authMethods = append(authMethods, ssh.PublicKeys(signer))
-	}
-	return authMethods
-}
+var (
+	fastCiphers = []string{ssh.CipherAES128GCM, ssh.CipherAES256GCM, ssh.CipherChaCha20Poly1305}
+	fastMacs    = []string{ssh.HMACSHA256ETM, ssh.HMACSHA512ETM}
+)
 
-func defaultKeys() []ssh.AuthMethod {
-	var keys []string
-	_ = filepath.WalkDir(filepath.Join(os.Getenv("HOME"), ".ssh"), func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return nil
-		}
-		if strings.HasPrefix(d.Name(), "id_") && !strings.HasSuffix(d.Name(), ".pub") {
-			keys = append(keys, path)
-		}
-		return nil
-	})
-	return parseIdentityFiles(keys)
-}
-
-func parseSSHConfig(sshconfig []byte) (map[string]*SSHConfig, error) {
-	configs := make(map[string]*SSHConfig)
-	scanner := bufio.NewScanner(bytes.NewReader(sshconfig))
-	var current *SSHConfig
-
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-
-		fields := strings.Fields(line)
-		if len(fields) < 2 {
-			continue
-		}
-		key := strings.ToLower(fields[0])
-		value := strings.Join(fields[1:], " ")
-
-		switch key {
-		case "host":
-			current = &SSHConfig{}
-			for _, h := range strings.Fields(value) {
-				configs[h] = current
-			}
-		default:
-			if current == nil {
-				continue
-			}
-			switch key {
-			case "hostname":
-				current.HostName = value
-			case "user":
-				current.User = value
-			case "port":
-				current.Port = value
-			case "identityfile":
-				current.IdentityFile = append(current.IdentityFile, files.ExpandPath(value))
-			case "proxyjump":
-				current.ProxyJump = value
-			}
-		}
-	}
-
-	if err := scanner.Err(); err != nil {
-		return nil, err
-	}
-
-	return configs, nil
-}
-
-func readSSHConfigFile() ([]byte, error) {
-	file, err := os.ReadFile(filepath.Join(os.Getenv("HOME"), ".ssh", "config"))
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
+var agentSigners = sync.OnceValue(func() []ssh.Signer {
+	conn, err := net.Dial("unix", os.Getenv("SSH_AUTH_SOCK"))
 	if err != nil {
-		return nil, err
+		return nil
 	}
-	return file, nil
+	signers, _ := agent.NewClient(conn).Signers()
+	return signers
+})
+
+func publicKeyAuth(identities []string) ssh.AuthMethod {
+	var signers []ssh.Signer
+	for _, file := range identities {
+		key, err := os.ReadFile(files.ExpandPath(file))
+		if err != nil {
+			continue
+		}
+		if signer, err := ssh.ParsePrivateKey(key); err == nil {
+			signers = append(signers, signer)
+		}
+	}
+	return ssh.PublicKeysCallback(func() ([]ssh.Signer, error) {
+		return slices.Concat(signers, agentSigners()), nil
+	})
 }
 
 var (
@@ -146,35 +78,38 @@ func passwordAuth(cfg *ssh.ClientConfig, remote string) ssh.AuthMethod {
 	})
 }
 
-func getConfigs() (map[string]*SSHConfig, error) {
-	data, err := readSSHConfigFile()
-	if err != nil {
-		return nil, err
+type options map[string][]string
+
+func (o options) get(key string) string {
+	if len(o[key]) == 0 {
+		return ""
 	}
-	configs, err := parseSSHConfig(data)
-	if err != nil {
-		return nil, err
-	}
-	return configs, nil
+	return o[key][0]
 }
 
-func expandHostAddress(hostAddress, port string) string {
-	cfgs, err := getConfigs()
+func sshOptions(user, host, port string) (options, error) {
+	args := []string{"-G"}
+	if port != "" {
+		args = append(args, "-p", port)
+	}
+	if user != "" {
+		args = append(args, "-l", user)
+	}
+	out, err := osexec.Command("ssh", append(args, "--", host)...).Output()
 	if err != nil {
-		return hostAddress
-	}
-	if conf, ok := cfgs[hostAddress]; ok {
-		if conf.HostName != "" {
-			hostAddress = conf.HostName
+		var exit *osexec.ExitError
+		if errors.As(err, &exit) {
+			err = errors.New(strings.TrimSpace(string(exit.Stderr)))
 		}
-		if port == "" {
-			port = conf.Port
+		return nil, fmt.Errorf("ssh -G %s: %w", host, err)
+	}
+	opts := options{}
+	for _, line := range strings.Split(string(out), "\n") {
+		if key, value, ok := strings.Cut(line, " "); ok {
+			opts[key] = append(opts[key], value)
 		}
 	}
-	if port == "" {
-		port = "22"
-	}
-	return fmt.Sprintf("%s:%s", hostAddress, port)
+	return opts, nil
 }
 
 type hop struct {
@@ -182,86 +117,68 @@ type hop struct {
 	cfg    *ssh.ClientConfig
 }
 
-func proxyChain(hostAddress string) ([]hop, error) {
-	configs, err := getConfigs()
+func resolveHop(target string) (hop, options, error) {
+	opts, err := sshOptions(parseSSHAddr(target))
 	if err != nil {
-		return nil, nil
+		return hop{}, nil, err
 	}
-	conf, ok := configs[hostAddress]
-	if !ok || conf.ProxyJump == "" || strings.EqualFold(conf.ProxyJump, "none") {
-		return nil, nil
-	}
-
-	var hops []hop
-	for _, entry := range strings.Split(conf.ProxyJump, ",") {
-		entry = strings.TrimSpace(entry)
-		if entry == "" {
-			continue
-		}
-		user, host, port := parseSSHAddr(entry)
-		remote := expandHostAddress(host, port)
-		cfg, err := MakeSSHConfig(host, remote)
-		if err != nil {
-			return nil, err
-		}
-		if user != "" {
-			cfg.User = user
-		}
-		hops = append(hops, hop{remote: remote, cfg: cfg})
-	}
-	return hops, nil
-}
-
-var (
-	fastCiphers = []string{ssh.CipherAES128GCM, ssh.CipherAES256GCM, ssh.CipherChaCha20Poly1305}
-	fastMacs    = []string{ssh.HMACSHA256ETM, ssh.HMACSHA512ETM}
-)
-
-func MakeSSHConfig(hostAddress, remote string) (*ssh.ClientConfig, error) {
-	configs, err := getConfigs()
-	if err != nil {
-		return nil, err
-	}
-	algorithms := ssh.SupportedAlgorithms()
 	hostKeyCB, err := verifyingHostKeyCallback()
 	if err != nil {
-		return nil, fmt.Errorf("host key verification setup failed: %w", err)
+		return hop{}, nil, fmt.Errorf("host key verification setup failed: %w", err)
 	}
-	hostKeyAlgos := hostKeyAlgorithms(remote, algorithms.HostKeys)
-	if conf, ok := configs[hostAddress]; ok {
-		sshConfig := &ssh.ClientConfig{
-			HostKeyAlgorithms: hostKeyAlgos,
-			Config: ssh.Config{
-				KeyExchanges: algorithms.KeyExchanges,
-				Ciphers:      fastCiphers,
-				MACs:         fastMacs,
-			},
-		}
-		if conf.User != "" {
-			sshConfig.User = conf.User
-		} else {
-			sshConfig.User = os.Getenv("USER")
-		}
-
-		if len(conf.IdentityFile) == 0 {
-			sshConfig.Auth = defaultKeys()
-		} else {
-			sshConfig.Auth = parseIdentityFiles(conf.IdentityFile)
-		}
-
-		sshConfig.HostKeyCallback = hostKeyCB
-		return sshConfig, nil
-	}
-	sshConfig := &ssh.ClientConfig{
+	algorithms := ssh.SupportedAlgorithms()
+	remote := net.JoinHostPort(opts.get("hostname"), opts.get("port"))
+	cfg := &ssh.ClientConfig{
+		User:              opts.get("user"),
+		Auth:              []ssh.AuthMethod{publicKeyAuth(opts["identityfile"])},
 		HostKeyCallback:   hostKeyCB,
-		User:              os.Getenv("USER"),
-		HostKeyAlgorithms: hostKeyAlgos,
+		HostKeyAlgorithms: hostKeyAlgorithms(remote, algorithms.HostKeys),
+		Timeout:           dialTimeout,
 		Config: ssh.Config{
 			KeyExchanges: algorithms.KeyExchanges,
 			Ciphers:      fastCiphers,
 			MACs:         fastMacs,
 		},
 	}
-	sshConfig.Auth = append(defaultKeys(), passwordAuth(sshConfig, remote))
-	return sshConfig, nil
+	if opts.get("passwordauthentication") != "no" && opts.get("batchmode") != "yes" {
+		cfg.Auth = append(cfg.Auth, passwordAuth(cfg, remote))
+	}
+	return hop{remote, cfg}, opts, nil
+}
+
+type endpoint struct {
+	hop
+	chain []hop
+	err   error
+}
+
+var (
+	endpointsMu sync.Mutex
+	endpoints   = map[string]*endpoint{}
+)
+
+func resolve(target string) *endpoint {
+	endpointsMu.Lock()
+	defer endpointsMu.Unlock()
+	if e, ok := endpoints[target]; ok {
+		return e
+	}
+	e := &endpoint{}
+	endpoints[target] = e
+
+	var opts options
+	e.hop, opts, e.err = resolveHop(target)
+	jump := opts.get("proxyjump")
+	if jump == "" || strings.EqualFold(jump, "none") {
+		return e
+	}
+	for _, entry := range strings.Split(jump, ",") {
+		h, _, err := resolveHop(strings.TrimSpace(entry))
+		if err != nil {
+			e.err = err
+			break
+		}
+		e.chain = append(e.chain, h)
+	}
+	return e
 }

@@ -127,11 +127,8 @@ func writeDir(path string, mode os.FileMode) error {
 	return os.Chmod(path, mode)
 }
 
-func WriteFile(path string, metadata *MetaData, chmod bool, content io.Reader, mkdir *MkdirCache, dryrun bool) error {
+func WriteFile(path string, metadata *MetaData, chmod bool, content io.Reader, mkdir *MkdirCache) error {
 	if metadata.IsDir() {
-		if dryrun {
-			return nil
-		}
 		mode := metadata.Mode &^ os.ModeType
 		if mode.Perm() == 0 {
 			mode = 0755
@@ -139,9 +136,6 @@ func WriteFile(path string, metadata *MetaData, chmod bool, content io.Reader, m
 		return writeDir(path, mode)
 	}
 	if metadata.IsSymlink() {
-		if dryrun {
-			return nil
-		}
 		err := os.Symlink(metadata.Link, path)
 		if !os.IsExist(err) {
 			return err
@@ -156,11 +150,6 @@ func WriteFile(path string, metadata *MetaData, chmod bool, content io.Reader, m
 	bufp := getBuf()
 	defer putBuf(bufp)
 	buf := *bufp
-
-	if dryrun {
-		_, err := io.CopyBuffer(io.Discard, body, buf)
-		return err
-	}
 
 	dir := filepath.Dir(path)
 	var setupErr error
