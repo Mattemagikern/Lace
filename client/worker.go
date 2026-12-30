@@ -359,6 +359,9 @@ func (ws *WorkSet) SpawnWorkers(n int, remote, server_command string, pipe func(
 
 func (ws *WorkSet) Wait() {
 	<-ws.done
+	if ws.progress != nil {
+		ws.progress.Clear()
+	}
 	for {
 		select {
 		case op, ok := <-ws.ops:

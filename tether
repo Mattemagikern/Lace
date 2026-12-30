@@ -2,7 +2,21 @@
 set -euo pipefail
 
 unset REMOTE TARGET_DIR LOCAL_DIR IGNORE
-RC="${TETHER_RC:-$(dirname "$(readlink -f "$0")")/.tetherrc}"
+PROJECT=""
+find_rc() {
+	local dir=$PWD
+	while [[ -n "$dir" ]]; do
+		if [[ -f "$dir/.tetherrc" ]]; then
+			PROJECT=$dir
+			RC=$dir/.tetherrc
+			return
+		fi
+		dir=${dir%/*}
+	done
+	RC=$(dirname "$(readlink -f "$0")")/.tetherrc
+}
+RC="${TETHER_RC:-}"
+[[ -n "$RC" ]] || find_rc
 env=()
 for v in ${!TETHER_@}; do env+=("$v=${!v}"); done
 [[ -f "$RC" ]] && source "$RC"
@@ -10,12 +24,21 @@ for kv in ${env[@]+"${env[@]}"}; do declare "$kv"; done
 
 REMOTE="${TETHER_REMOTE:-${REMOTE:-}}"
 TARGET_DIR="${TETHER_TARGET:-${TARGET_DIR:-}}"
-LOCAL_DIR="${TETHER_LOCAL:-${LOCAL_DIR:-.}}"
+LOCAL_DIR="${TETHER_LOCAL:-${LOCAL_DIR:-${PROJECT:-.}}}"
+[[ -z "$PROJECT" || "$LOCAL_DIR" == /* ]] || LOCAL_DIR="$PROJECT/$LOCAL_DIR"
+LOCAL_DIR="${LOCAL_DIR%/}"
+TARGET_DIR="${TARGET_DIR%/}"
+
+SUBDIR=""
+root=$(cd "$LOCAL_DIR" 2>/dev/null && pwd -P) || root=""
+here=$(pwd -P)
+[[ -n "$root" && "$here" == "$root"/* ]] && SUBDIR="${here#"$root"}"
 [[ -n "${TETHER_IGNORE:-}" ]] && read -ra IGNORE <<< "$TETHER_IGNORE"
 [[ -v IGNORE ]] || IGNORE=()
 
 PUSH=true
 PULL=false
+PULL_PATHS=()
 EXEC=true
 DETACH=false
 ARGS=()
@@ -27,6 +50,10 @@ Usage: tether [options] [--] <command...>
 Sync the local tree to a remote build host with lace, run a command there,
 and optionally pull results back.
 
+The nearest .tetherrc in the current directory or above marks the project
+root: that directory is what gets synced, and the command runs in the
+remote directory matching the one you are in.
+
 Options are only recognized before the remote command. Everything from
 the first non-flag argument (or after '--') is passed through verbatim.
 
@@ -34,14 +61,16 @@ Options:
   --no-push       Skip the push step.
   --pull          Pull the remote tree back after the command runs. Local
                   files that are newer, or missing on the remote, are kept.
+  --pull=<path>   Pull only <path>, relative to the project root, without
+                  applying the ignore patterns. May be given more than once.
   --no-exec       Sync only; do not run a command remotely.
   --detach        Run the remote command inside a detached tmux session.
   -i, --ignore <pat>
                   Skip paths matching <pat>. May be given more than once.
   -h, --help      Show this help.
 
-Configuration (env vars override \$TETHER_RC, default: .tetherrc next to
-this script):
+Configuration (env vars override the config file: \$TETHER_RC, else the
+nearest .tetherrc upwards, else the one next to this script; using $RC):
   TETHER_REMOTE   SSH host or alias        (current: $REMOTE)
   TETHER_TARGET   Remote directory         (current: $TARGET_DIR)
   TETHER_LOCAL    Local directory          (current: $LOCAL_DIR)
@@ -53,6 +82,7 @@ while [[ $# -gt 0 ]]; do
 	case "$1" in
 		--no-push)  PUSH=false; shift ;;
 		--pull)     PULL=true;  shift ;;
+		--pull=*)   PULL=true; p="${1#--pull=}"; p="${p#/}"; PULL_PATHS+=("${p%/}"); shift ;;
 		--no-exec)  EXEC=false; shift ;;
 		--detach)   DETACH=true; shift ;;
 		-i|--ignore) IGNORE+=("${2:?--ignore requires a pattern}"); shift 2 ;;
@@ -63,16 +93,13 @@ while [[ $# -gt 0 ]]; do
 	esac
 done
 
-sync() {
-	local ign=() p
-	for p in ${IGNORE[@]+"${IGNORE[@]}"}; do ign+=(--ignore "$p"); done
-	time lace ${ign[@]+"${ign[@]}"} "$@"
-}
+IGN=()
+for p in ${IGNORE[@]+"${IGNORE[@]}"}; do IGN+=(--ignore "$p"); done
 
 rexec() {
 	local tty=-T dir
 	[[ -t 0 ]] && ! $DETACH && tty=-t
-	dir=$(printf %q "$TARGET_DIR" | sed 's/\\~/~/g')
+	dir=$(printf %q "$TARGET_DIR$SUBDIR" | sed 's/\\~/~/g')
 	ssh "$tty" "$REMOTE" "bash -lc $(printf %q "cd $dir && $1")"
 }
 
@@ -95,7 +122,7 @@ if [[ ${#missing[@]} -gt 0 ]]; then
 	exit 1
 fi
 
-$PUSH && sync "${LOCAL_DIR%/}" "$REMOTE:${TARGET_DIR%/}"
+$PUSH && lace ${IGN[@]+"${IGN[@]}"} "$LOCAL_DIR" "$REMOTE:$TARGET_DIR"
 
 if $EXEC; then
 	cmd=$(printf '%q ' "${ARGS[@]}")
@@ -108,6 +135,9 @@ if $EXEC; then
 	rexec "$cmd"
 fi
 
-if $PULL; then
-	sync --update --no-delete "$REMOTE:${TARGET_DIR%/}" "${LOCAL_DIR%/}"
+if $PULL && [[ ${#PULL_PATHS[@]} -eq 0 ]]; then
+	lace ${IGN[@]+"${IGN[@]}"} --update --no-delete "$REMOTE:$TARGET_DIR" "$LOCAL_DIR"
 fi
+for p in ${PULL_PATHS[@]+"${PULL_PATHS[@]}"}; do
+	lace --update --no-delete "$REMOTE:$TARGET_DIR/$p" "$LOCAL_DIR/$p"
+done

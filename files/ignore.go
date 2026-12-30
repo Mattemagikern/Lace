@@ -1,9 +1,15 @@
 package files
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"path"
+	"path/filepath"
 	"strings"
+
+	"golang.org/x/sys/unix"
 )
 
 type rule struct {
@@ -36,6 +42,24 @@ func parseRule(pat string) (rule, error) {
 		return r, fmt.Errorf("invalid ignore pattern %q: %w", pat, err)
 	}
 	return r, nil
+}
+
+const IgnoreFile = ".laceignore"
+
+func LoadIgnore(root string, pats []string) ([]string, error) {
+	data, err := os.ReadFile(filepath.Join(root, IgnoreFile))
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, unix.ENOTDIR) {
+		return pats, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if line = strings.TrimSpace(line); line != "" && !strings.HasPrefix(line, "#") {
+			pats = append(pats, line)
+		}
+	}
+	return pats, nil
 }
 
 func NewMatcher(pats []string) (*Matcher, error) {

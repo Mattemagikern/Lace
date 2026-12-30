@@ -2,9 +2,10 @@ package cfg
 
 import (
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
 	"runtime"
-	"strings"
 
 	"github.com/Mattemagikern/flags"
 )
@@ -29,7 +30,8 @@ func Make() ([]string, error) {
 	f.SetFlag(&Version, flags.Key{"", "--version"}, "Prints version")
 	f.SetFlag(&Verbose, flags.Key{"-v", "--verbose"}, "enables verbose logging")
 	f.SetFlag(&Help, flags.Key{"-h", "--help"}, "Prints this message")
-	f.SetFlag(&Dryrun, flags.Key{"", "--dryrun"}, "performs a dry run, no changes made")
+	f.SetFlag(&Dryrun, flags.Key{"-n", "--dry-run"}, "list what would change, transfer nothing")
+	f.SetFlag(&Dryrun, flags.Key{"", "--dryrun"}, "same as --dry-run")
 	f.SetFlag(&Update, flags.Key{"-u", "--update"}, "skip files that are newer on the destination")
 	f.SetFlag(&NoDelete, flags.Key{"", "--no-delete"}, "keep destination files that are missing from the source")
 	f.SetFlag(&Server, flags.Key{"", "--server"}, "starts server instance")
@@ -46,13 +48,12 @@ func Make() ([]string, error) {
 	return args, nil
 }
 
-func PrintHelpAndExit() {
-	fmt.Printf("Usage: %s [options] [arguments]\n", os.Args[0])
+func Usage(w io.Writer) {
+	fmt.Fprintf(w, "Usage: %s [options] <source> <destination>\n\n", filepath.Base(os.Args[0]))
+	fmt.Fprintln(w, "One side may be remote: [user@]host[:port]:path\n\nOptions:")
 	for _, line := range f.Help() {
-		fmt.Println("\t" + strings.Join(line[:], ", "))
+		fmt.Fprintf(w, "  %-18s %s\n", line[0], line[1])
 	}
-	fmt.Println("Version: ", VersionString())
-	os.Exit(0)
 }
 
 func VersionString() string {

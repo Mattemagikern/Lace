@@ -23,11 +23,7 @@ func NewStatus(w io.Writer) *Status {
 }
 
 func (s *Status) Set(msg string) {
-	if s == nil || s.w == nil {
-		return
-	}
-	if !s.tty {
-		fmt.Fprintln(s.w, msg)
+	if s == nil || !s.tty {
 		return
 	}
 	pad := s.prev - len(msg)
@@ -39,7 +35,7 @@ func (s *Status) Set(msg string) {
 }
 
 func (s *Status) Clear() {
-	if s == nil || s.w == nil || !s.tty || s.prev == 0 {
+	if s == nil || !s.tty || s.prev == 0 {
 		return
 	}
 	fmt.Fprintf(s.w, "\r%*s\r", s.prev, "")

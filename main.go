@@ -5,7 +5,6 @@ import (
 	"log/slog"
 	"os"
 	"runtime"
-	"strings"
 	"syscall"
 	"time"
 
@@ -43,6 +42,7 @@ func main() {
 }
 
 func run() int {
+	start := time.Now()
 	args, err := cfg.Make()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -55,7 +55,8 @@ func run() int {
 	}
 
 	if cfg.Help {
-		cfg.PrintHelpAndExit()
+		cfg.Usage(os.Stdout)
+		return 0
 	}
 
 	if cfg.Verbose {
@@ -64,16 +65,6 @@ func run() int {
 	}
 	slog.SetDefault(logger)
 	syscall.Umask(0)
-
-	ig, err := files.NewMatcher(cfg.Ignore)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-
-	if cfg.Dryrun {
-		logger.Info("performing dry run...")
-	}
 
 	if cfg.Server {
 		logger.Info("starting server instance...")
@@ -87,40 +78,41 @@ func run() int {
 	}
 
 	if len(args) != 2 {
-		fmt.Fprintf(os.Stderr, "expected <source> <destination>, got %d arguments\n", len(args))
+		fmt.Fprintf(os.Stderr, "expected <source> <destination>, got %d arguments\n\n", len(args))
+		cfg.Usage(os.Stderr)
 		return 1
 	}
 
-	from := args[0]
-	to := args[1]
-
-	if strings.Contains(from, ":") && strings.Contains(to, ":") {
-		logger.Error("both source and target cannot be remote")
-		return 1
-	}
-
+	from, to := args[0], args[1]
 	push := true
-	var local, remotePath, remote string
-	var pipe func(string, string) exec.Pipe
-	if !strings.Contains(from, ":") && !strings.Contains(to, ":") {
-		pipe = osexec.NewPipe
-		local = from
-		remote, remotePath = to, to
-	} else {
+	local, remote, remotePath := from, to, to
+	pipe := osexec.NewPipe
+	switch {
+	case ssh.IsRemote(from) && ssh.IsRemote(to):
+		fmt.Fprintln(os.Stderr, "both source and destination cannot be remote")
+		return 1
+	case ssh.IsRemote(from):
+		push, local = false, to
+		remote, remotePath = ssh.ParseDestination(from)
 		pipe = ssh.NewPipe
-		if strings.Contains(from, ":") {
-			remote = from
-			local = to
-			push = false
-		} else {
-			remote = to
-			local = from
-		}
-		remote, remotePath = ssh.ParseDestination(remote)
+	case ssh.IsRemote(to):
+		remote, remotePath = ssh.ParseDestination(to)
+		pipe = ssh.NewPipe
 	}
 
 	if local == "" || remotePath == "" {
 		fmt.Fprintln(os.Stderr, "empty source or destination path")
+		return 1
+	}
+
+	ignore, err := files.LoadIgnore(local, cfg.Ignore)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	ig, err := files.NewMatcher(ignore)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
 
@@ -134,7 +126,7 @@ func run() int {
 		fmt.Fprintf(os.Stderr, "failed to connect: %v\n", err)
 		return 1
 	}
-	err = transfer(local, remotePath, localIndex, push, st)
+	summary, err := transfer(local, remotePath, localIndex, push, ignore, st)
 	ws.Close()
 	ws.Wait()
 	st.Clear()
@@ -142,6 +134,10 @@ func run() int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
+	if cfg.Dryrun {
+		summary = "dry run: " + summary
+	}
+	fmt.Printf("%s in %s\n", summary, time.Since(start).Round(time.Millisecond))
 	if n := ws.Failures(); n > 0 {
 		fmt.Fprintf(os.Stderr, "%d operations failed\n", n)
 		return 1
@@ -149,10 +145,10 @@ func run() int {
 	return 0
 }
 
-func transfer(local, remotePath string, localIndex <-chan client.Side, push bool, st *client.Status) error {
-	c, err := client.NewClient(local, remotePath, localIndex, ws, cfg.Ignore, st)
+func transfer(local, remotePath string, localIndex <-chan client.Side, push bool, ignore []string, st *client.Status) (string, error) {
+	c, err := client.NewClient(local, remotePath, localIndex, ws, ignore, st)
 	if err != nil {
-		return fmt.Errorf("failed to create client: %w", err)
+		return "", fmt.Errorf("failed to create client: %w", err)
 	}
 	if push {
 		err = c.Push()
@@ -160,7 +156,7 @@ func transfer(local, remotePath string, localIndex <-chan client.Side, push bool
 		err = c.Pull()
 	}
 	if err != nil {
-		return fmt.Errorf("file transfer failed: %w", err)
+		return "", fmt.Errorf("file transfer failed: %w", err)
 	}
-	return nil
+	return c.Summary, nil
 }

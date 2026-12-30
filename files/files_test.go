@@ -3,6 +3,7 @@ package files
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -103,5 +104,21 @@ func TestMetaFromStatMatchesLstat(t *testing.T) {
 	m, _ := lstatAt(unix.AT_FDCWD, filepath.Join(dir, "p"), filepath.Join(dir, "p"))
 	if transferable(m.Mode) {
 		t.Errorf("fifo reported as transferable: %v", m.Mode)
+	}
+}
+
+func TestLoadIgnore(t *testing.T) {
+	dir := t.TempDir()
+	got, err := LoadIgnore(dir, []string{"cli"})
+	if err != nil || !reflect.DeepEqual(got, []string{"cli"}) {
+		t.Fatalf("without ignore file: %v, %v", got, err)
+	}
+	os.WriteFile(filepath.Join(dir, IgnoreFile), []byte("# build output\nbuild/\n\n  *.o  \n"), 0644)
+	got, err = LoadIgnore(dir, []string{"cli"})
+	if want := []string{"cli", "build/", "*.o"}; err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v, %v, want %v", got, err, want)
+	}
+	if got, err := LoadIgnore(filepath.Join(dir, IgnoreFile), nil); err != nil || got != nil {
+		t.Fatalf("file root: %v, %v", got, err)
 	}
 }

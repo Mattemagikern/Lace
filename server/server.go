@@ -39,7 +39,10 @@ func NewServer(p exec.Pipe) *Server {
 func (w *Server) Server() error {
 	logger := slog.Default()
 	defer w.c.Close()
-	if err := w.c.AcceptHandshake(cfg.VERSION); err != nil {
+	switch err := w.c.AcceptHandshake(cfg.VERSION); {
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return nil
+	case err != nil:
 		return fmt.Errorf("handshake: %w", err)
 	}
 	for {
@@ -72,7 +75,6 @@ func (w *Server) handleIndex(payload interface{}) error {
 		reply.Index, err = files.MakeIndex(reply.Root, ig)
 	}
 	if err != nil {
-		logger.Error(fmt.Sprintf("index %s: %v", reply.Root, err))
 		reply.Err = err.Error()
 		reply.Missing = files.Missing(reply.Index, err)
 	}

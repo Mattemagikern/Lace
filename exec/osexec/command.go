@@ -6,7 +6,6 @@ import (
 	"os/exec"
 	"strings"
 
-	"github.com/mattemagikern/lace/cfg"
 	myexec "github.com/mattemagikern/lace/exec"
 )
 
@@ -25,9 +24,13 @@ func NewPipe(_, command string) myexec.Pipe {
 }
 
 func (peer *LocalExec) Open() error {
-	var err error
 	parts := strings.Fields(peer.command)
-	peer.cmd = exec.Command(parts[0], parts[1:]...)
+	self, err := os.Executable()
+	if err != nil {
+		self = parts[0]
+	}
+	peer.cmd = exec.Command(self, parts[1:]...)
+	peer.cmd.Stderr = os.Stderr
 	peer.stdin, err = peer.cmd.StdinPipe()
 	if err != nil {
 		return err
@@ -36,15 +39,6 @@ func (peer *LocalExec) Open() error {
 	peer.stdout, err = peer.cmd.StdoutPipe()
 	if err != nil {
 		return err
-	}
-	if cfg.Verbose {
-		stderr, err := peer.cmd.StderrPipe()
-		if err != nil {
-			return err
-		}
-		go func() {
-			io.Copy(os.Stderr, stderr)
-		}()
 	}
 	return peer.cmd.Start()
 }

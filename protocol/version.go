@@ -26,7 +26,7 @@ func (c *Connection) Handshake(build string) error {
 	}
 	ty, payload, err := c.ReadMessage()
 	if err != nil {
-		return fmt.Errorf("no version reply from server, it is likely older than this client (%s): %w", build, err)
+		return fmt.Errorf("no reply from the remote lace, check that it is installed and on the remote PATH: %w", err)
 	}
 	if ty != TypeHello {
 		return fmt.Errorf("expected version reply, got message type %d", ty)

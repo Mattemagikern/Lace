@@ -57,8 +57,9 @@ Setting up a Lace server
 
 A "Lace server" is just an SSH-reachable host with the ``lace`` binary
 installed somewhere on the default ``PATH``. There is no daemon to run and
-no port to open beyond ``sshd``. The first-time setup has two parts:
-placing the binary, and tuning ``sshd`` for the parallel-channel workload.
+no port to open beyond ``sshd``, and a stock ``sshd`` configuration is
+enough: workers are spread over several SSH connections so that none
+carries more than 10 sessions, the OpenSSH default for ``MaxSessions``.
 
 1. Place the binary on the remote host
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -96,40 +97,7 @@ must speak the same protocol version (the number printed by
 ``lace --version``); builds only need reinstalling on both ends when that
 number changes.
 
-2. Tune ``sshd`` for parallel channels
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-Lace opens **one TCP connection per remote host** and multiplexes one SSH
-channel per worker on top of it (the Go ``crypto/ssh`` library handles
-this internally, OpenSSH ``ControlMaster`` settings in ``~/.ssh/config``
-are *not* consulted). With the default of one worker per CPU core, a busy
-client easily asks for more channels than a stock ``sshd`` allows.
-
-Drop the following into ``/etc/ssh/sshd_config.d/lace.conf`` on the remote:
-
-.. code-block:: sshd_config
-
-        # --- Concurrency ---
-        MaxSessions 128
-        MaxStartups 100:30:200
-
-        # --- Keepalives ---
-        ClientAliveInterval 30
-        ClientAliveCountMax 6
-        TCPKeepAlive yes
-
-
-3. Validate and reload ``sshd``
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-Always test the config before reloading so a typo cannot lock you out of
-the host:
-
-.. code-block:: bash
-
-        sshd -t && systemctl reload sshd
-
-4. Verify from the client
+2. Verify from the client
 ~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Confirm the remote can find ``lace`` on the non-interactive ``PATH`` and
@@ -152,7 +120,9 @@ The general form is::
         lace [options] <source> <destination>
 
 Either side may be a local path or a remote of the form
-``user@host:port:path``. Both sides being remote is not supported.
+``[user@]host[:port]:path``. Both sides being remote is not supported.
+An argument with a ``/`` before its first ``:`` is a local path, so
+``./notes:old`` is local.
 
 The destination is made a mirror of the source: files that differ are
 overwritten, and files missing from the source are **deleted**. Use
@@ -188,8 +158,8 @@ Options
 ``-u``, ``--update``          Skip files that are newer on the destination.
 ``--no-delete``               Keep destination files that are missing
                               from the source.
-``--dryrun``                  List what would be written and deleted;
-                              transfer nothing.
+``-n``, ``--dry-run``         List what would be written and deleted;
+                              transfer nothing. ``--dryrun`` also works.
 ``--server``                  Run as a server instance (used internally
                               by the client over SSH).
 ``--version``                 Print version and exit.
@@ -216,6 +186,10 @@ root. A pattern containing an interior ``/`` is anchored implicitly.
 
         lace --ignore .git/ --ignore '*.o' ./src user@host:22:/srv/app
 
+Patterns are also read from a ``.laceignore`` file in the root of the
+local directory, one per line; blank lines and lines starting with ``#``
+are skipped. They are added to any ``--ignore`` flags.
+
 Ignored directories are pruned during the walk, so their contents are never
 stat'd or sent. The same patterns are applied to both sides of the
 transfer, which means ignored paths on the destination are left untouched
@@ -241,6 +215,20 @@ The ``tether`` script wraps lace to provide a push-build-pull workflow for
 remote execution / development.
 It syncs a local tree to a remote host, runs a command there, and optionally
 pulls the results back.
+
+Put a ``.tetherrc`` in the root of each project:
+
+.. code-block:: bash
+
+        REMOTE=buildhost
+        TARGET_DIR=~/work/myproject
+        IGNORE=(.git/ build/)
+
+``tether`` uses the nearest ``.tetherrc`` in the current directory or
+above. The directory holding it is the tree that gets synced, wherever in
+the project you run ``tether`` from, and the command runs in the matching
+remote subdirectory. Without one, the ``.tetherrc`` next to the ``tether``
+script is used and the current directory is synced.
 In addition to the use cases mentioned below, see ``tether --help`` for more options.
 
 Push source to a build server and compile
@@ -268,3 +256,14 @@ After the build completes, the updated remote tree (e.g. compiled objects,
 artifacts) is synced back to the local directory. The pull runs with
 ``--update --no-delete``, so files edited or created locally during the
 build are left alone.
+
+Pull only the build output
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Give ``--pull`` a path, relative to the project root, to pull just that
+file or directory. The ignore patterns are not applied to it, so the build
+directory can be ignored on push and still be fetched:
+
+.. code-block:: bash
+
+        tether --pull=build/out make -j8

@@ -1,7 +1,6 @@
 package ssh
 
 import (
-	"fmt"
 	"io"
 	"os"
 	"strconv"
@@ -26,17 +25,13 @@ var (
 	connSeq   atomic.Uint64
 )
 
-const maxConnShards = 4
+const (
+	minConnShards      = 4
+	maxSessionsPerConn = 10
+)
 
 func connShards() int {
-	n := cfg.Jobs
-	if n > maxConnShards {
-		n = maxConnShards
-	}
-	if n < 1 {
-		n = 1
-	}
-	return n
+	return max(1, min(cfg.Jobs, minConnShards), (cfg.Jobs+maxSessionsPerConn-1)/maxSessionsPerConn)
 }
 
 func sharedClient(remote string, cfg *ssh.ClientConfig, chain []hop, shard int) (*ssh.Client, error) {
@@ -106,14 +101,18 @@ type SSH struct {
 	stdout  io.Reader
 }
 
-func ParseDestination(input string) (string, string) {
-	idx := strings.LastIndex(input, ":")
-	if idx == -1 {
-		return input, ""
+func IsRemote(arg string) bool {
+	host, _, ok := strings.Cut(arg, ":")
+	return ok && !strings.Contains(host, "/")
+}
+
+func ParseDestination(input string) (remote, path string) {
+	host, rest, _ := strings.Cut(input, ":")
+	port, path, ok := strings.Cut(rest, ":")
+	if ok && port != "" && strings.Trim(port, "0123456789") == "" {
+		return host + ":" + port, path
 	}
-	remote := input[:idx]
-	path := input[idx+1:]
-	return remote, path
+	return host, rest
 }
 
 func parseSSHAddr(input string) (user, host, port string) {
@@ -170,17 +169,7 @@ func (peer *SSH) Open() error {
 	peer.stdin = stdin
 	peer.stdout = stdout
 
-	if cfg.Verbose {
-		stderr, err := session.StderrPipe()
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "failed to get stderr pipe:", err)
-			return err
-		}
-		go func() {
-			io.Copy(os.Stderr, stderr)
-		}()
-	}
-
+	session.Stderr = os.Stderr
 	return session.Start(peer.command)
 }
 

@@ -20,6 +20,8 @@ type Side struct {
 }
 
 type Client struct {
+	Summary string
+
 	ws     *WorkSet
 	st     *Status
 	local  Side
@@ -116,6 +118,18 @@ func (c *Client) submit(e files.Change, push bool) error {
 	return c.ws.submit(&readOp{path: e.Path, meta: e.Meta, chmod: chmod})
 }
 
+func humanBytes(n int64) string {
+	const units = "kMGT"
+	f, i := float64(n), -1
+	for ; f >= 1000 && i < len(units)-1; i++ {
+		f /= 1000
+	}
+	if i < 0 {
+		return fmt.Sprintf("%d B", n)
+	}
+	return fmt.Sprintf("%.1f %cB", f, units[i])
+}
+
 func (c *Client) transfer(src, dst files.FileIndex, push bool) error {
 	c.st.Set("Comparing...")
 	diff := files.Compare(src, dst, files.CompareOpts{Update: cfg.Update, NoDelete: cfg.NoDelete})
@@ -131,19 +145,23 @@ func (c *Client) transfer(src, dst files.FileIndex, push bool) error {
 			fmt.Println("delete", p)
 		}
 	}
-	fmt.Printf("Changed files: %d, Deleted files: %d \n", len(diff.Changed), diff.Deleted)
-	if cfg.Dryrun || len(diff.Changed)+diff.Deleted == 0 {
-		return nil
-	}
-
-	entries, links, chmods := splitPhases(diff.Changed)
 	var byteCount int64
-	for _, e := range entries {
+	for _, e := range diff.Changed {
 		if e.Meta.Mode.IsRegular() {
 			byteCount += e.Meta.Size
 		}
 	}
-	if byteCount > 0 {
+	if len(diff.Changed)+diff.Deleted == 0 {
+		c.Summary = "up to date"
+		return nil
+	}
+	c.Summary = fmt.Sprintf("%d written, %d deleted, %s", len(diff.Changed), diff.Deleted, humanBytes(byteCount))
+	if cfg.Dryrun {
+		return nil
+	}
+
+	entries, links, chmods := splitPhases(diff.Changed)
+	if byteCount > 0 && c.st != nil && c.st.tty {
 		label := "Download progress:"
 		if push {
 			label = "Upload progress:"

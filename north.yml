@@ -23,7 +23,7 @@
 #      remotes: <which remote to use>
 #           <name>: <URL>
 #
-Command-Manifest: .commands/manifest.yml
+#Command-Manifest: .commands/manifest.yml
 #
 #Self: <semi-optional, highly recommended>
 #    path: . #self.path is always set to "."
@@ -31,3 +31,11 @@ Command-Manifest: .commands/manifest.yml
 #    remotes:
 #        origin: git@github.com:someuser/north.git
 #        upstream: git@github.com:Mattemagikern/north.git
+
+Commands:
+  install:
+    path: .commands/install
+    help: "Build lace and install locally, or to a remote SSH host (user@host[:port] [/remote/dest/path])"
+
+  main:
+    path: .commands/main
